@@ -1,0 +1,9 @@
+.build/
+.swiftpm/
+build/
+.DS_Store
+.env
+
+# Xcode per-user state
+*.xcodeproj/xcuserdata/
+*.xcodeproj/project.xcworkspace/xcuserdata/

@@ -1,0 +1,293 @@
+import XCTest
+@testable import ChromeMCPAllowCore
+
+final class ConnectionTrackerTests: XCTestCase {
+    private let lsofSample = """
+        p41572
+        cnode
+        f18
+        n127.0.0.1:58959->127.0.0.1:9222
+        p43010
+        cGoogle Chrome
+        f265
+        n127.0.0.1:9222->127.0.0.1:58959
+        f286
+        n127.0.0.1:9222->127.0.0.1:58986
+        p43489
+        cnode
+        f18
+        n127.0.0.1:58986->127.0.0.1:9222
+        p43010
+        cGoogle Chrome
+        f10
+        n127.0.0.1:9222
+        p999
+        cOther
+        f3
+        n127.0.0.1:58990->127.0.0.1:9333
+        p1000
+        cOther
+        f4
+        n127.0.0.1:58991->127.0.0.1:9222
+        """
+
+    func testParseLsofOutputExtractsOnlyClientConnections() {
+        let connections = LsofConnectionLister.parse(output: lsofSample, port: 9222)
+        XCTAssertEqual(
+            connections,
+            [
+                ClientConnection(pid: 41572, processName: "node", localPort: 58959),
+                ClientConnection(pid: 43489, processName: "node", localPort: 58986),
+                ClientConnection(pid: 1000, processName: "Other", localPort: 58991),
+            ])
+        XCTAssertEqual(connections.map(\.processName), ["node", "node", "Other"])
+        XCTAssertEqual(connections.map(\.localPort), [58959, 58986, 58991])
+    }
+
+    func testConnectionIdentityIgnoresProcessName() {
+        let first = ClientConnection(pid: 43489, processName: "node", localPort: 58986)
+        let renamed = ClientConnection(pid: 43489, processName: "chrome-devtools-mcp", localPort: 58986)
+        let otherPort = ClientConnection(pid: 43489, processName: "node", localPort: 59000)
+        XCTAssertEqual(first, renamed)
+        XCTAssertEqual(first.hashValue, renamed.hashValue)
+        XCTAssertNotEqual(first, otherPort)
+    }
+
+    func testRenamedProcessNameDoesNotMakeSameSocketLookNew() {
+        let tracker = ConnectionTracker(settleInterval: 1.5)
+        let t0 = Date(timeIntervalSince1970: 1000)
+        _ = tracker.observe([existing, newConn], promptVisible: false, now: t0)
+        // Same socket (pid + localPort) now reports a different command name.
+        let renamed = ClientConnection(pid: newConn.pid, processName: "renamed", localPort: newConn.localPort)
+        let reported = tracker.observe(
+            [existing, renamed, anotherConn], promptVisible: true, now: t0.addingTimeInterval(0.3))
+        XCTAssertEqual(reported, [anotherConn])
+    }
+
+    func testParseLsofOutputEmptyOrMalformed() {
+        XCTAssertTrue(LsofConnectionLister.parse(output: "", port: 9222).isEmpty)
+        XCTAssertTrue(LsofConnectionLister.parse(output: "garbage\nn-no-pid", port: 9222).isEmpty)
+        // Server-side row only.
+        let serverOnly = "p43010\ncGoogle Chrome\nf265\nn127.0.0.1:9222->127.0.0.1:58959\n"
+        XCTAssertTrue(LsofConnectionLister.parse(output: serverOnly, port: 9222).isEmpty)
+    }
+
+    private let existing = ClientConnection(pid: 41572, processName: "node", localPort: 58959)
+    private let newConn = ClientConnection(pid: 43489, processName: "node", localPort: 58986)
+    private let anotherConn = ClientConnection(pid: 43490, processName: "node", localPort: 59001)
+
+    func testInitialSnapshotBecomesBaselineEvenWhenPromptVisible() {
+        let tracker = ConnectionTracker(settleInterval: 1.5)
+        let t0 = Date(timeIntervalSince1970: 1000)
+        let result = tracker.observe([existing, newConn], promptVisible: true, now: t0)
+        XCTAssertTrue(result.isEmpty)
+        XCTAssertEqual(tracker.baselineConnections, [existing, newConn])
+    }
+
+    func testNewConnectionReportedWhenPromptVisible() {
+        let tracker = ConnectionTracker(settleInterval: 1.5)
+        let t0 = Date(timeIntervalSince1970: 1000)
+        XCTAssertTrue(tracker.observe([existing], promptVisible: false, now: t0).isEmpty)
+
+        let t1 = t0.addingTimeInterval(0.3)
+        let reported = tracker.observe([existing, newConn], promptVisible: true, now: t1)
+        XCTAssertEqual(reported, [newConn])
+        // Baseline is not mutated while the prompt is visible.
+        XCTAssertEqual(tracker.baselineConnections, [existing])
+    }
+
+    /// Regression test for the race: the connection is first seen one tick before Chrome's
+    /// prompt becomes visible. It must still be reported as the requester.
+    func testConnectionObservedBeforePromptIsStillReported() {
+        let tracker = ConnectionTracker(settleInterval: 1.5)
+        let t0 = Date(timeIntervalSince1970: 1000)
+        XCTAssertTrue(tracker.observe([existing], promptVisible: false, now: t0).isEmpty)
+
+        // Tick 1: connection exists, prompt not visible yet.
+        let t1 = t0.addingTimeInterval(0.3)
+        XCTAssertTrue(tracker.observe([existing, newConn], promptVisible: false, now: t1).isEmpty)
+        XCTAssertEqual(tracker.pendingConnections, [newConn])
+        XCTAssertFalse(tracker.baselineConnections.contains(newConn))
+
+        // Tick 2: prompt now visible; newConn must be reported.
+        let t2 = t1.addingTimeInterval(0.3)
+        let reported = tracker.observe([existing, newConn], promptVisible: true, now: t2)
+        XCTAssertEqual(reported, [newConn])
+    }
+
+    func testPromptDismissalPromotesCurrentConnectionsToBaseline() {
+        let tracker = ConnectionTracker(settleInterval: 1.5)
+        let t0 = Date(timeIntervalSince1970: 1000)
+        _ = tracker.observe([existing], promptVisible: false, now: t0)
+        let t1 = t0.addingTimeInterval(0.3)
+        XCTAssertEqual(tracker.observe([existing, newConn], promptVisible: true, now: t1), [newConn])
+
+        let t2 = t1.addingTimeInterval(0.3)
+        XCTAssertTrue(tracker.observe([existing, newConn], promptVisible: false, now: t2).isEmpty)
+        XCTAssertEqual(tracker.baselineConnections, [existing, newConn])
+
+        // No prompt afterwards: the connection promoted at dismissal is not reported.
+        let t3 = t2.addingTimeInterval(0.3)
+        XCTAssertTrue(tracker.observe([existing, newConn], promptVisible: false, now: t3).isEmpty)
+        XCTAssertFalse(tracker.observe([existing, newConn], promptVisible: true, now: t3).contains(newConn))
+    }
+
+    func testSettledConnectionPromotedWithoutPromptAfterInterval() {
+        let tracker = ConnectionTracker(settleInterval: 1.5)
+        let t0 = Date(timeIntervalSince1970: 1000)
+        _ = tracker.observe([existing], promptVisible: false, now: t0)
+
+        let t1 = t0.addingTimeInterval(0.3)
+        _ = tracker.observe([existing, newConn], promptVisible: false, now: t1)
+        let t2 = t1.addingTimeInterval(0.5)
+        _ = tracker.observe([existing, newConn], promptVisible: false, now: t2)
+        XCTAssertFalse(tracker.baselineConnections.contains(newConn))
+        XCTAssertTrue(tracker.pendingConnections.contains(newConn))
+
+        let t3 = t1.addingTimeInterval(1.6)
+        _ = tracker.observe([existing, newConn], promptVisible: false, now: t3)
+        XCTAssertTrue(tracker.baselineConnections.contains(newConn))
+        XCTAssertTrue(tracker.pendingConnections.isEmpty)
+    }
+
+    func testClosedConnectionsRemovedFromBaseline() {
+        let tracker = ConnectionTracker(settleInterval: 1.5)
+        let t0 = Date(timeIntervalSince1970: 1000)
+        _ = tracker.observe([existing, newConn], promptVisible: false, now: t0)
+        let t1 = t0.addingTimeInterval(0.3)
+        _ = tracker.observe([existing], promptVisible: false, now: t1)
+        XCTAssertEqual(tracker.baselineConnections, [existing])
+    }
+
+    func testSamePIDNewPortIsReportedAsNewConnection() {
+        let tracker = ConnectionTracker(settleInterval: 1.5)
+        let t0 = Date(timeIntervalSince1970: 1000)
+        _ = tracker.observe([newConn], promptVisible: false, now: t0)
+        let t1 = t0.addingTimeInterval(0.3)
+        let reconnected = ClientConnection(pid: 43489, processName: "node", localPort: 59005)
+        let reported = tracker.observe([newConn, reconnected], promptVisible: true, now: t1)
+        XCTAssertEqual(reported, [reconnected])
+    }
+
+    func testConnectionArrivingAfterPromptDismissalIsNotAbsorbedIntoBaseline() {
+        let tracker = ConnectionTracker(settleInterval: 1.5)
+        let t0 = Date(timeIntervalSince1970: 1000)
+        _ = tracker.observe([existing], promptVisible: false, now: t0)
+        let t1 = t0.addingTimeInterval(0.3)
+        XCTAssertEqual(tracker.observe([existing, newConn], promptVisible: true, now: t1), [newConn])
+
+        // Prompt dismissed; the approved requester is gone, and a brand-new connection
+        // (anotherConn) shows up in the very tick where the prompt is seen as gone.
+        let t2 = t1.addingTimeInterval(0.3)
+        XCTAssertTrue(tracker.observe([existing, anotherConn], promptVisible: false, now: t2).isEmpty)
+        XCTAssertEqual(tracker.baselineConnections, [existing])
+        XCTAssertTrue(tracker.pendingConnections.contains(anotherConn))
+
+        // Its own prompt appears: it must be reported, not swallowed by the baseline.
+        let t3 = t2.addingTimeInterval(0.3)
+        XCTAssertEqual(tracker.observe([existing, anotherConn], promptVisible: true, now: t3), [anotherConn])
+    }
+
+    func testConnectionArrivingWhilePromptIsAlreadyVisibleGetsReportedOnNextPrompt() {
+        let tracker = ConnectionTracker(settleInterval: 1.5)
+        let t0 = Date(timeIntervalSince1970: 1000)
+        _ = tracker.observe([existing], promptVisible: false, now: t0)
+        let t1 = t0.addingTimeInterval(0.3)
+        XCTAssertEqual(tracker.observe([existing, newConn], promptVisible: true, now: t1), [newConn])
+
+        // A second client connects while the first prompt is still on screen. It is not part
+        // of the decision made for that prompt.
+        let t2 = t1.addingTimeInterval(0.3)
+        XCTAssertEqual(
+            tracker.observe([existing, newConn, anotherConn], promptVisible: true, now: t2),
+            [newConn, anotherConn])
+
+        // Prompt dismissed; the first requester closed, the late connection is still open.
+        let t3 = t2.addingTimeInterval(0.3)
+        XCTAssertTrue(tracker.observe([existing, anotherConn], promptVisible: false, now: t3).isEmpty)
+        XCTAssertEqual(tracker.baselineConnections, [existing])
+        XCTAssertTrue(tracker.pendingConnections.contains(anotherConn))
+
+        // The late connection's own prompt must report it as a requester.
+        let t4 = t3.addingTimeInterval(0.3)
+        XCTAssertEqual(tracker.observe([existing, anotherConn], promptVisible: true, now: t4), [anotherConn])
+    }
+
+    func testResetForgetsPendingConnections() {
+        let tracker = ConnectionTracker(settleInterval: 1.5)
+        let t0 = Date(timeIntervalSince1970: 1000)
+        _ = tracker.observe([existing], promptVisible: false, now: t0)
+        _ = tracker.observe([existing, newConn], promptVisible: false, now: t0)
+        XCTAssertEqual(tracker.pendingConnections, [newConn])
+
+        tracker.reset(to: [existing, newConn])
+        XCTAssertEqual(tracker.baselineConnections, [existing, newConn])
+        XCTAssertTrue(tracker.pendingConnections.isEmpty)
+        XCTAssertTrue(tracker.recentlyPromotedConnections.isEmpty)
+        // The reset connection is now treated as known.
+        let t1 = t0.addingTimeInterval(0.3)
+        XCTAssertTrue(tracker.observe([existing, newConn], promptVisible: true, now: t1).isEmpty)
+    }
+
+    // MARK: - F5/F6 late prompts and promotions
+
+    func testPromptAppearingAfterSettleIntervalAttributesRecentlyPromotedConnection() {
+        let tracker = ConnectionTracker(settleInterval: 1.5, recentPromotionWindow: 5.0)
+        let t0 = Date(timeIntervalSince1970: 1000)
+        _ = tracker.observe([existing], promptVisible: false, now: t0)
+        let t1 = t0.addingTimeInterval(0.3)
+        _ = tracker.observe([existing, newConn], promptVisible: false, now: t1)
+        // Settles and is promoted to the baseline at t1 + 1.6s, still with no prompt visible.
+        let t2 = t1.addingTimeInterval(1.6)
+        XCTAssertTrue(tracker.observe([existing, newConn], promptVisible: false, now: t2).isEmpty)
+        XCTAssertTrue(tracker.baselineConnections.contains(newConn))
+        XCTAssertEqual(tracker.recentlyPromotedConnections, [newConn])
+
+        // Prompt only becomes visible 0.4s later → the recently promoted connection is attributed.
+        let t3 = t2.addingTimeInterval(0.4)
+        XCTAssertEqual(tracker.observe([existing, newConn], promptVisible: true, now: t3), [newConn])
+        // Attribution consumes the promotion so the same connection is not attributed twice.
+        let t4 = t3.addingTimeInterval(0.3)
+        XCTAssertTrue(tracker.observe([existing, newConn], promptVisible: true, now: t4).isEmpty)
+        XCTAssertTrue(tracker.recentlyPromotedConnections.isEmpty)
+        // Dismissal promotes it (it was the attributed requester) and clears the session.
+        XCTAssertTrue(tracker.observe([existing, newConn], promptVisible: false, now: t4.addingTimeInterval(0.3)).isEmpty)
+        XCTAssertTrue(tracker.baselineConnections.contains(newConn))
+    }
+
+    func testRecentPromotionFallbackExpiresAfterWindow() {
+        let tracker = ConnectionTracker(settleInterval: 1.5, recentPromotionWindow: 5.0)
+        let t0 = Date(timeIntervalSince1970: 1000)
+        _ = tracker.observe([existing], promptVisible: false, now: t0)
+        let t1 = t0.addingTimeInterval(0.3)
+        _ = tracker.observe([existing, newConn], promptVisible: false, now: t1)
+        let t2 = t1.addingTimeInterval(1.6)
+        _ = tracker.observe([existing, newConn], promptVisible: false, now: t2)
+        XCTAssertTrue(tracker.baselineConnections.contains(newConn))
+
+        // Prompt appears 5.5s after promotion → too late to be attributed to it.
+        let late = t2.addingTimeInterval(5.5)
+        XCTAssertTrue(tracker.observe([existing, newConn], promptVisible: true, now: late).isEmpty)
+    }
+
+    func testMarkPromptRequestersPromotesLateConnectionOnDismissal() {
+        let tracker = ConnectionTracker(settleInterval: 1.5)
+        let t0 = Date(timeIntervalSince1970: 1000)
+        _ = tracker.observe([existing], promptVisible: false, now: t0)
+        let t1 = t0.addingTimeInterval(0.3)
+        // Prompt visible with no new connection.
+        XCTAssertTrue(tracker.observe([existing], promptVisible: true, now: t1).isEmpty)
+        // A late connection arrives while the prompt is still visible.
+        let t2 = t1.addingTimeInterval(0.3)
+        XCTAssertEqual(tracker.observe([existing, anotherConn], promptVisible: true, now: t2), [anotherConn])
+        // Watcher attributes it to the visible prompt.
+        tracker.markPromptRequesters([anotherConn])
+        // Dismissal promotes it because it was an attributed requester.
+        let t3 = t2.addingTimeInterval(0.3)
+        XCTAssertTrue(tracker.observe([existing, anotherConn], promptVisible: false, now: t3).isEmpty)
+        XCTAssertEqual(tracker.baselineConnections, [existing, anotherConn])
+        // A later prompt for the same connection is no longer attributed as fresh.
+        let t4 = t3.addingTimeInterval(0.3)
+        XCTAssertTrue(tracker.observe([existing, anotherConn], promptVisible: true, now: t4).isEmpty)
+    }
+}

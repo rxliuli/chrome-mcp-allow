@@ -1,0 +1,590 @@
+import XCTest
+@testable import ChromeMCPAllowCore
+
+final class TestAlertBox {
+    var asked: [UnknownRequest] = []
+    var dismissCount = 0
+    var answer: Decision?
+    var autoAnswer = true
+    var pending: [(UnknownRequest, (Decision?) -> Void)] = []
+
+    func ask(_ request: UnknownRequest, completion: @escaping (Decision?) -> Void) {
+        asked.append(request)
+        if autoAnswer {
+            completion(answer)
+        } else {
+            pending.append((request, completion))
+        }
+    }
+
+    func dismiss() {
+        dismissCount += 1
+    }
+
+    func respondFirst(_ decision: Decision?) {
+        let (_, completion) = pending.removeFirst()
+        completion(decision)
+    }
+}
+
+final class ChromeWatcherTests: XCTestCase {
+    private var tempDir: URL!
+    private var policyURL: URL!
+    private var log: AppLog!
+    private var policy: PolicyStore!
+    private var controller: FakePromptController!
+    private var lister: FakeConnectionLister!
+    private var chains: FakeChainProvider!
+    private var alert: TestAlertBox!
+    private var watcher: ChromeWatcher!
+
+    private let existing = ClientConnection(pid: 41572, processName: "node", localPort: 58959)
+    private let new = ClientConnection(pid: 43489, processName: "node", localPort: 58986)
+    private let secondNew = ClientConnection(pid: 52001, processName: "node", localPort: 59111)
+    private let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+
+    override func setUp() {
+        super.setUp()
+        tempDir = makeTempDirectory("watcher")
+        policyURL = tempDir.appendingPathComponent("policy.json")
+        log = makeLog(in: tempDir)
+        policy = PolicyStore(policyURL: policyURL)
+        try? policy.load()
+        controller = FakePromptController()
+        lister = FakeConnectionLister(clients: [existing])
+        chains = FakeChainProvider()
+        alert = TestAlertBox()
+    }
+
+    override func tearDown() {
+        watcher?.stopOnQueue()
+        try? FileManager.default.removeItem(at: tempDir)
+        super.tearDown()
+    }
+
+    private func startWatcher() {
+        watcher = ChromeWatcher(
+            controller: controller,
+            connections: lister,
+            chainProvider: chains,
+            policy: policy,
+            log: log,
+            pollInterval: 3600,
+            verifyTimeout: 0.15,
+            askUser: alert.ask,
+            dismissUserAlert: alert.dismiss,
+            deliverToMain: { $0() },
+            returnToQueue: { $0() }
+        )
+        watcher.startOnQueue(scheduleTimer: false)
+        watcher.setAccessibilityTrustedOnQueue(true)
+    }
+
+    /// First tick without a prompt: existing connections become the baseline.
+    private func establishBaseline() {
+        controller.clearPrompt()
+        lister.clients = [existing]
+        watcher.tick(now: t0)
+    }
+
+    private func triggerPrompt(with connection: ClientConnection, at time: Date) {
+        lister.clients = [existing, connection]
+        if controller.prompt == nil {
+            controller.showPrompt()
+        }
+        watcher.tick(now: time)
+    }
+
+    private func dismissPrompt(at time: Date) {
+        controller.clearPrompt()
+        lister.clients = [existing]
+        watcher.tick(now: time)
+    }
+
+    // MARK: - Core flows
+
+    func testKnownChainAutoAllowsWithoutAlert() throws {
+        try policy.add(AllowRule(kind: .processTitle, value: "pi", displayName: "pi"))
+        chains.chains[new.pid] = piChain()
+        startWatcher()
+        establishBaseline()
+
+        triggerPrompt(with: new, at: t0.addingTimeInterval(0.3))
+
+        XCTAssertTrue(alert.asked.isEmpty)
+        XCTAssertEqual(controller.pressedActions, [.allow])
+        XCTAssertEqual(policy.rules.count, 1)
+
+        let text = logContents(log)
+        XCTAssertTrue(text.contains("event=prompt_detected"))
+        XCTAssertTrue(text.contains("event=new_clients pids=43489"))
+        XCTAssertTrue(text.contains("event=chain_summary pid=43489 initiator=pi"))
+        XCTAssertTrue(text.contains("event=auto_allow pids=43489 rules=processTitle:pi generation=1"))
+        XCTAssertTrue(text.contains("event=prompt_dismissed action=allow"))
+    }
+
+    func testUnknownChainShowsAlertAndAllowOnceApprovesThenForgets() {
+        alert.answer = .allowOnce
+        chains.chains[new.pid] = detachedChain(mcpPID: new.pid, triggerPID: 43488)
+        startWatcher()
+        establishBaseline()
+
+        triggerPrompt(with: new, at: t0.addingTimeInterval(0.3))
+
+        XCTAssertEqual(alert.asked.count, 1)
+        XCTAssertEqual(alert.asked.first?.requesters.map(\.pid), [new.pid])
+        XCTAssertEqual(alert.asked.first?.requesters.first?.chain.last?.pid, 1)
+        XCTAssertEqual(controller.pressedActions, [.allow])
+        XCTAssertTrue(policy.rules.isEmpty)
+        XCTAssertNil(policy.matchingRule(for: detachedChain()))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: policyURL.path))
+
+        let text = logContents(log)
+        XCTAssertTrue(text.contains("event=alert_requested unknown_pids=43489 generation=1"))
+        XCTAssertTrue(text.contains("event=decision_allow_once"))
+        XCTAssertTrue(text.contains("event=prompt_dismissed action=allow"))
+
+        // Prompt gone → session resets; a later identical chain asks again (allow-once is not remembered).
+        dismissPrompt(at: t0.addingTimeInterval(1.0))
+        alert.answer = .deny
+        triggerPrompt(with: new, at: t0.addingTimeInterval(1.3))
+        XCTAssertEqual(alert.asked.count, 2)
+    }
+
+    func testAlwaysAllowPersistsAndNextIdenticalChainAutoAllows() throws {
+        alert.answer = .alwaysAllow
+        chains.chains[new.pid] = detachedChain(mcpPID: new.pid, triggerPID: 43488)
+        startWatcher()
+        establishBaseline()
+
+        triggerPrompt(with: new, at: t0.addingTimeInterval(0.3))
+
+        XCTAssertEqual(alert.asked.count, 1)
+        XCTAssertEqual(controller.pressedActions, [.allow])
+        XCTAssertEqual(policy.rules.count, 1)
+        XCTAssertEqual(policy.rules.first?.kind, .chainSignature)
+
+        let reloaded = PolicyStore(policyURL: policyURL)
+        try reloaded.load()
+        XCTAssertEqual(reloaded.rules.count, 1)
+
+        // Prompt dismissed, connection closes.
+        dismissPrompt(at: t0.addingTimeInterval(1.0))
+
+        // Second connection from the same runtime chain: auto-approved, no alert.
+        chains.chains[secondNew.pid] = detachedChain(mcpPID: secondNew.pid, triggerPID: 52000)
+        triggerPrompt(with: secondNew, at: t0.addingTimeInterval(1.3))
+
+        XCTAssertEqual(alert.asked.count, 1, "second connection must not raise an alert")
+        XCTAssertEqual(controller.pressedActions, [.allow, .allow])
+        XCTAssertEqual(policy.rules.count, 1)
+        let text = logContents(log)
+        XCTAssertTrue(text.contains("event=auto_allow pids=52001 rules=chainSignature:"))
+    }
+
+    func testDenyPressesCancelAndKeepsPolicyEmpty() {
+        alert.answer = .deny
+        chains.chains[new.pid] = detachedChain(mcpPID: new.pid, triggerPID: 43488)
+        startWatcher()
+        establishBaseline()
+
+        triggerPrompt(with: new, at: t0.addingTimeInterval(0.3))
+
+        XCTAssertEqual(alert.asked.count, 1)
+        XCTAssertEqual(controller.pressedActions, [.cancel])
+        XCTAssertTrue(policy.rules.isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: policyURL.path))
+        let text = logContents(log)
+        XCTAssertTrue(text.contains("event=decision_deny"))
+        XCTAssertTrue(text.contains("event=press action=cancel attempt=1 result=pressed"))
+        XCTAssertTrue(text.contains("event=prompt_dismissed action=cancel"))
+    }
+
+    func testNoNewClientDoesNotActOrAskAndLogsOnce() {
+        startWatcher()
+        establishBaseline()
+
+        controller.showPrompt()
+        lister.clients = [existing]
+        watcher.tick(now: t0.addingTimeInterval(0.3))
+        watcher.tick(now: t0.addingTimeInterval(0.6))
+
+        XCTAssertTrue(controller.pressedActions.isEmpty)
+        XCTAssertTrue(alert.asked.isEmpty)
+        let text = logContents(log)
+        let occurrences = text.components(separatedBy: "event=no_new_client").count - 1
+        XCTAssertEqual(occurrences, 1)
+        XCTAssertTrue(text.contains("event=prompt_detected"))
+    }
+
+    /// Connection seen one tick before the prompt becomes visible must still be treated as the
+    /// requester (the tracker keeps it "pending", not baseline).
+    func testConnectionSeenBeforePromptIsAttributedToRequester() throws {
+        try policy.add(AllowRule(kind: .processTitle, value: "pi", displayName: "pi"))
+        chains.chains[new.pid] = piChain()
+        startWatcher()
+        establishBaseline()
+
+        // Prompt not visible yet, but the connection is already established.
+        lister.clients = [existing, new]
+        watcher.tick(now: t0.addingTimeInterval(0.3))
+        XCTAssertTrue(controller.pressedActions.isEmpty)
+
+        // Next tick: Chrome's prompt is visible.
+        controller.showPrompt()
+        watcher.tick(now: t0.addingTimeInterval(0.6))
+
+        XCTAssertTrue(alert.asked.isEmpty)
+        XCTAssertEqual(controller.pressedActions, [.allow])
+        XCTAssertTrue(logContents(log).contains("event=auto_allow pids=43489"))
+    }
+
+    func testDuplicateAlertNotShownWhileDecisionPending() {
+        alert.autoAnswer = false
+        chains.chains[new.pid] = detachedChain(mcpPID: new.pid, triggerPID: 43488)
+        startWatcher()
+        establishBaseline()
+
+        triggerPrompt(with: new, at: t0.addingTimeInterval(0.3))
+        XCTAssertEqual(alert.asked.count, 1)
+        XCTAssertTrue(controller.pressedActions.isEmpty)
+
+        // Further ticks with the same prompt must not raise another alert.
+        watcher.tick(now: t0.addingTimeInterval(0.6))
+        watcher.tick(now: t0.addingTimeInterval(0.9))
+        XCTAssertEqual(alert.asked.count, 1)
+
+        // User chooses Deny.
+        alert.respondFirst(.deny)
+        XCTAssertEqual(alert.asked.count, 1)
+        XCTAssertEqual(controller.pressedActions, [.cancel])
+        XCTAssertTrue(logContents(log).contains("event=decision_deny"))
+    }
+
+    func testPromptVanishingWhileAlertPendingDismissesAlertAndIgnoresLateDecision() {
+        alert.autoAnswer = false
+        chains.chains[new.pid] = detachedChain(mcpPID: new.pid, triggerPID: 43488)
+        startWatcher()
+        establishBaseline()
+
+        triggerPrompt(with: new, at: t0.addingTimeInterval(0.3))
+        XCTAssertEqual(alert.asked.count, 1)
+
+        // Prompt disappears (e.g. user answered Chrome directly).
+        dismissPrompt(at: t0.addingTimeInterval(0.6))
+        XCTAssertEqual(alert.dismissCount, 1)
+        XCTAssertTrue(logContents(log).contains("event=prompt_vanished_before_decision"))
+
+        // A late answer from the dismissed alert must not press anything.
+        alert.respondFirst(.allowOnce)
+        XCTAssertTrue(controller.pressedActions.isEmpty)
+        XCTAssertTrue(logContents(log).contains("event=decision_discarded"))
+    }
+
+    /// F12: the app's alert-busy path calls completion(nil); the session must not stay wedged.
+    func testNilDecisionDiscardsAndAllowsReAlert() {
+        alert.autoAnswer = false
+        chains.chains[new.pid] = detachedChain(mcpPID: new.pid, triggerPID: 43488)
+        startWatcher()
+        establishBaseline()
+
+        triggerPrompt(with: new, at: t0.addingTimeInterval(0.3))
+        XCTAssertEqual(alert.asked.count, 1)
+
+        // Simulates presentAlert's busy path: completion(nil) without a user decision.
+        alert.respondFirst(nil)
+        XCTAssertTrue(controller.pressedActions.isEmpty)
+        let text = logContents(log)
+        XCTAssertTrue(text.contains("event=decision_discarded reason=no_decision"))
+
+        // Session is idle again, so the still-visible prompt is presented again next tick.
+        watcher.tick(now: t0.addingTimeInterval(0.6))
+        XCTAssertEqual(alert.asked.count, 2)
+        XCTAssertTrue(controller.pressedActions.isEmpty)
+    }
+
+    // MARK: - F1: prompt identity across session transitions
+
+    func testPromptChangedWhileAlertPendingDismissesAlertAndReEvaluates() {
+        alert.autoAnswer = false
+        chains.chains[new.pid] = detachedChain(mcpPID: new.pid, triggerPID: 43488)
+        startWatcher()
+        establishBaseline()
+
+        triggerPrompt(with: new, at: t0.addingTimeInterval(0.3))
+        XCTAssertEqual(alert.asked.count, 1)
+        XCTAssertEqual(alert.asked.first?.prompt.generation, 1)
+
+        // Prompt A is replaced by prompt B while the alert is still open.
+        controller.showPrompt()
+        watcher.tick(now: t0.addingTimeInterval(0.6))
+        XCTAssertEqual(alert.dismissCount, 1)
+        XCTAssertTrue(logContents(log).contains("event=prompt_changed_before_decision expected_generation=1 current_generation=2"))
+
+        // Late answer for alert A is discarded and never presses prompt B.
+        alert.respondFirst(.allowOnce)
+        XCTAssertTrue(controller.pressedActions.isEmpty)
+
+        // Next tick re-evaluates prompt B and asks again for its own generation.
+        watcher.tick(now: t0.addingTimeInterval(0.9))
+        XCTAssertEqual(alert.asked.count, 2)
+        XCTAssertEqual(alert.asked.last?.prompt.generation, 2)
+    }
+
+    func testNewPromptAfterActionIsEvaluatedSeparately() throws {
+        try policy.add(AllowRule(kind: .processTitle, value: "pi", displayName: "pi"))
+        chains.chains[new.pid] = piChain()
+        chains.chains[secondNew.pid] = piChain()
+        startWatcher()
+        establishBaseline()
+
+        triggerPrompt(with: new, at: t0.addingTimeInterval(0.3))
+        XCTAssertEqual(controller.pressedActions, [.allow])
+        XCTAssertEqual(logContents(log).components(separatedBy: "event=auto_allow").count - 1, 1)
+
+        // Prompt B (new generation) appears immediately with another requester.
+        lister.clients = [existing, secondNew]
+        controller.showPrompt()
+        watcher.tick(now: t0.addingTimeInterval(0.6))
+        watcher.tick(now: t0.addingTimeInterval(0.9))
+
+        XCTAssertEqual(controller.pressedActions, [.allow, .allow])
+        XCTAssertEqual(alert.asked.count, 0)
+        let text = logContents(log)
+        XCTAssertEqual(text.components(separatedBy: "event=auto_allow").count - 1, 2)
+        XCTAssertTrue(text.contains("event=prompt_detected") && text.contains("generation=2"))
+    }
+
+    // MARK: - F2: no probes while paused/untrusted/Chrome absent; baseline reset on resume
+
+    func testPausedAndUntrustedDoNotProbeAxOrConnections() {
+        startWatcher()
+        establishBaseline()
+
+        watcher.setPausedOnQueue(true)
+        let promptReads = controller.currentPromptCalls
+        let lsofCalls = lister.listCalls
+        let chromeChecks = controller.chromeRunningCalls
+        watcher.tick(now: t0.addingTimeInterval(0.3))
+        XCTAssertEqual(controller.currentPromptCalls, promptReads, "paused tick must not read AX")
+        XCTAssertEqual(lister.listCalls, lsofCalls, "paused tick must not run lsof")
+        XCTAssertEqual(controller.chromeRunningCalls, chromeChecks, "paused tick must not even query Chrome")
+
+        watcher.setPausedOnQueue(false)
+        watcher.setAccessibilityTrustedOnQueue(false)
+        let promptReads2 = controller.currentPromptCalls
+        let lsofCalls2 = lister.listCalls
+        watcher.tick(now: t0.addingTimeInterval(0.6))
+        XCTAssertEqual(controller.currentPromptCalls, promptReads2, "untrusted tick must not read AX")
+        XCTAssertEqual(lister.listCalls, lsofCalls2, "untrusted tick must not run lsof")
+
+        // Resume: first tick resets the baseline once, then normal polling resumes.
+        watcher.setAccessibilityTrustedOnQueue(true)
+        let promptReads3 = controller.currentPromptCalls
+        let lsofCalls3 = lister.listCalls
+        watcher.tick(now: t0.addingTimeInterval(0.9))
+        XCTAssertEqual(controller.currentPromptCalls, promptReads3 + 1)
+        XCTAssertEqual(lister.listCalls, lsofCalls3 + 1)
+        XCTAssertTrue(logContents(log).contains("event=baseline_reset"))
+        watcher.tick(now: t0.addingTimeInterval(1.2))
+        XCTAssertEqual(controller.currentPromptCalls, promptReads3 + 2)
+        XCTAssertEqual(lister.listCalls, lsofCalls3 + 2)
+    }
+
+    func testChromeNotRunningSkipsAxAndConnectionProbes() throws {
+        try policy.add(AllowRule(kind: .processTitle, value: "pi", displayName: "pi"))
+        startWatcher()
+        establishBaseline()
+
+        controller.chromeRunning = false
+        let promptReads = controller.currentPromptCalls
+        let lsofCalls = lister.listCalls
+        let chromeChecks = controller.chromeRunningCalls
+        watcher.tick(now: t0.addingTimeInterval(0.3))
+        XCTAssertEqual(controller.chromeRunningCalls, chromeChecks + 1)
+        XCTAssertEqual(controller.currentPromptCalls, promptReads, "no Chrome → no AX prompt scan")
+        XCTAssertEqual(lister.listCalls, lsofCalls, "no Chrome → no lsof")
+
+        // Chrome starts again with a prompt already visible: first tick re-baselines without
+        // acting on connections that predate our watch.
+        controller.chromeRunning = true
+        chains.chains[new.pid] = piChain()
+        lister.clients = [existing, new]
+        controller.showPrompt()
+        watcher.tick(now: t0.addingTimeInterval(0.6))
+        XCTAssertTrue(controller.pressedActions.isEmpty)
+        XCTAssertTrue(alert.asked.isEmpty)
+
+        watcher.tick(now: t0.addingTimeInterval(0.9))
+        XCTAssertTrue(controller.pressedActions.isEmpty, "existing connection is baseline after reset")
+        XCTAssertTrue(alert.asked.isEmpty)
+        XCTAssertTrue(logContents(log).contains("event=no_new_client"))
+    }
+
+    func testPausedDoesNotActAndResetsBaselineOnResume() {
+        chains.chains[new.pid] = piChain()
+        startWatcher()
+        establishBaseline()
+
+        watcher.setPausedOnQueue(true)
+        XCTAssertEqual(watcher.status, .paused)
+
+        triggerPrompt(with: new, at: t0.addingTimeInterval(0.3))
+        XCTAssertTrue(controller.pressedActions.isEmpty)
+        XCTAssertTrue(alert.asked.isEmpty)
+        XCTAssertFalse(logContents(log).contains("event=prompt_detected"))
+
+        // Resume while the same prompt is still on screen: the first tick resets the baseline
+        // to the current connections, so nothing is attributed or acted on.
+        watcher.setPausedOnQueue(false)
+        XCTAssertEqual(watcher.status, .watching)
+        watcher.tick(now: t0.addingTimeInterval(0.6))
+        XCTAssertTrue(controller.pressedActions.isEmpty)
+        XCTAssertTrue(alert.asked.isEmpty)
+        XCTAssertTrue(logContents(log).contains("event=baseline_reset"))
+        watcher.tick(now: t0.addingTimeInterval(0.9))
+        XCTAssertTrue(controller.pressedActions.isEmpty)
+        XCTAssertTrue(alert.asked.isEmpty)
+        XCTAssertTrue(logContents(log).contains("event=no_new_client"))
+    }
+
+    // MARK: - F5/F6: late prompts and late connections
+
+    func testPromptAppearingAfterConnectionPromotedIsAttributed() throws {
+        try policy.add(AllowRule(kind: .processTitle, value: "pi", displayName: "pi"))
+        chains.chains[new.pid] = piChain()
+        startWatcher()
+        establishBaseline()
+
+        // Connection appears without a prompt; after settleInterval it is promoted to baseline.
+        lister.clients = [existing, new]
+        watcher.tick(now: t0.addingTimeInterval(0.3))
+        watcher.tick(now: t0.addingTimeInterval(2.0))
+
+        // Prompt only becomes visible later (busy Chrome / queued prompt).
+        controller.showPrompt()
+        watcher.tick(now: t0.addingTimeInterval(2.2))
+
+        XCTAssertTrue(alert.asked.isEmpty)
+        XCTAssertEqual(controller.pressedActions, [.allow])
+        XCTAssertTrue(logContents(log).contains("event=auto_allow pids=43489 rules=processTitle:pi"))
+    }
+
+    func testLateConnectionAttributedWhilePromptStillVisible() throws {
+        try policy.add(AllowRule(kind: .processTitle, value: "pi", displayName: "pi"))
+        chains.chains[new.pid] = piChain()
+        startWatcher()
+        establishBaseline()
+
+        // Prompt visible with no new client → ignored for now.
+        controller.showPrompt()
+        watcher.tick(now: t0.addingTimeInterval(0.3))
+        XCTAssertTrue(logContents(log).contains("event=no_new_client"))
+        XCTAssertTrue(controller.pressedActions.isEmpty)
+
+        // A client connects while the same prompt is still on screen: it is attributed.
+        lister.clients = [existing, new]
+        watcher.tick(now: t0.addingTimeInterval(0.6))
+
+        XCTAssertEqual(controller.pressedActions, [.allow])
+        let text = logContents(log)
+        XCTAssertTrue(text.contains("event=late_client_attributed pids=43489 generation=1"))
+        XCTAssertTrue(text.contains("event=auto_allow pids=43489"))
+    }
+
+    // MARK: - F8: unresolvable chains are dropped
+
+    func testRequesterWithEmptyChainIsDroppedAndRetriedWhenResolvable() {
+        alert.answer = .alwaysAllow
+        chains.chains[new.pid] = []  // client vanished / sysctl could not resolve it
+        startWatcher()
+        establishBaseline()
+
+        triggerPrompt(with: new, at: t0.addingTimeInterval(0.3))
+        XCTAssertTrue(alert.asked.isEmpty, "no alert with an empty chain")
+        XCTAssertTrue(controller.pressedActions.isEmpty)
+        XCTAssertTrue(policy.rules.isEmpty, "no empty-hash rule")
+        let text = logContents(log)
+        XCTAssertTrue(text.contains("event=client_gone pid=43489 reason=empty_chain"))
+        XCTAssertTrue(text.contains("event=no_new_client reason=clients_gone"))
+
+        // Prompt is still visible; once the chain is resolvable the same prompt is attributed
+        // (also exercises F6 late attribution).
+        chains.chains[new.pid] = detachedChain(mcpPID: new.pid, triggerPID: 43488)
+        watcher.tick(now: t0.addingTimeInterval(0.6))
+        XCTAssertEqual(alert.asked.count, 1)
+        XCTAssertEqual(controller.pressedActions, [.allow])
+        XCTAssertEqual(policy.rules.count, 1)
+        XCTAssertEqual(policy.rules.first?.kind, .chainSignature)
+    }
+
+    // MARK: - F4: sheet diagnostics
+
+    func testObservedAndUnrecognizedSheetTitlesAreLogged() throws {
+        try policy.add(AllowRule(kind: .processTitle, value: "pi", displayName: "pi"))
+        chains.chains[new.pid] = piChain()
+        startWatcher()
+        establishBaseline()
+
+        // A sheet whose title the matcher does not recognize (and no prompt) is logged once.
+        controller.lastObservedSheetTitles = ["Some unrelated sheet"]
+        watcher.tick(now: t0.addingTimeInterval(0.3))
+        XCTAssertTrue(logContents(log).contains("event=unrecognized_sheet titles=\"Some unrelated sheet\""))
+        watcher.tick(now: t0.addingTimeInterval(0.45))
+        XCTAssertEqual(
+            logContents(log).components(separatedBy: "event=unrecognized_sheet").count - 1, 1)
+
+        // Recognized prompt: observed titles + generation + match kind are logged.
+        controller.lastObservedSheetTitles = ["Allow remote debugging?"]
+        controller.showPrompt(matchKind: .structure)
+        lister.clients = [existing, new]
+        watcher.tick(now: t0.addingTimeInterval(0.6))
+        let text = logContents(log)
+        XCTAssertTrue(text.contains("event=observed_sheets titles=\"Allow remote debugging?\""))
+        XCTAssertTrue(text.contains("generation=1 match=structure"))
+    }
+
+    func testTruncatedSheetScanIsLoggedOnce() {
+        startWatcher()
+        establishBaseline()
+        controller.lastSheetScanTruncated = true
+        watcher.tick(now: t0.addingTimeInterval(0.3))
+        watcher.tick(now: t0.addingTimeInterval(0.6))
+        let text = logContents(log)
+        XCTAssertEqual(text.components(separatedBy: "event=sheet_scan_truncated").count - 1, 1)
+    }
+
+    // MARK: - Status
+
+    func testStatusTransitions() {
+        var observed: [ChromeWatcher.Status] = []
+        watcher = ChromeWatcher(
+            controller: controller,
+            connections: lister,
+            chainProvider: chains,
+            policy: policy,
+            log: log,
+            askUser: alert.ask,
+            dismissUserAlert: alert.dismiss,
+            deliverToMain: { $0() },
+            returnToQueue: { $0() }
+        )
+        watcher.onStatusChange = { observed.append($0) }
+        watcher.startOnQueue(scheduleTimer: false)
+        XCTAssertEqual(watcher.status, .needsAccessibilityPermission)
+        watcher.setAccessibilityTrustedOnQueue(true)
+        XCTAssertEqual(watcher.status, .watching)
+        watcher.setPausedOnQueue(true)
+        XCTAssertEqual(watcher.status, .paused)
+        watcher.setPausedOnQueue(false)
+        XCTAssertEqual(watcher.status, .watching)
+        watcher.setAccessibilityTrustedOnQueue(false)
+        XCTAssertEqual(watcher.status, .needsAccessibilityPermission)
+        watcher.setAccessibilityTrustedOnQueue(true)
+        watcher.stopOnQueue()
+        XCTAssertEqual(watcher.status, .stopped)
+        XCTAssertEqual(
+            observed,
+            [.needsAccessibilityPermission, .watching, .paused, .watching, .needsAccessibilityPermission, .watching, .stopped])
+    }
+}
