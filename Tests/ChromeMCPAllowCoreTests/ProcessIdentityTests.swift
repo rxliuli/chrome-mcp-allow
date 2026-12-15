@@ -49,6 +49,8 @@ final class ProcessIdentityTests: XCTestCase {
         for name in [
             "node", "npm", "npx", "sh", "bash", "zsh", "-zsh", "fish", "login", "launchd",
             "iTerm2", "iTermServer-3.7.6", "Terminal", "chrome-devtools-mcp", "env",
+            "Ghostty", "ghostty", "WezTerm", "wezterm-gui", "Warp",
+            "Alacritty", "alacritty", "kitty", "tmux", "screen",
             // F9: general-purpose interpreters are runtimes, never an initiator identity.
             "python", "python2", "python3", "python3.12", "ruby", "perl", "java", "php",
             "osascript", "uv", "uvx", "pipx",

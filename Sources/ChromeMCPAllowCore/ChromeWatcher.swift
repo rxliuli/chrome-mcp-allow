@@ -1,5 +1,34 @@
 import Foundation
 
+/// High-level health of the Chrome target independently of the watcher's own lifecycle status.
+public enum ChromeHealth: Equatable {
+    case chromeNotRunning
+    case debugPortInactive
+    case watching
+}
+
+/// Summary of one handled prompt for display in the menu bar's Recent Activity section.
+public struct WatcherActivity: Equatable {
+    public enum Kind: String, Equatable {
+        case autoAllowed = "auto_allowed"
+        case allowedOnce = "allowed_once"
+        case alwaysAllowed = "always_allowed"
+        case denied = "denied"
+    }
+
+    public let timestamp: Date
+    public let kind: Kind
+    public let summary: String
+    public let detail: String?
+
+    public init(timestamp: Date = Date(), kind: Kind, summary: String, detail: String? = nil) {
+        self.timestamp = timestamp
+        self.kind = kind
+        self.summary = summary
+        self.detail = detail
+    }
+}
+
 /// Polls Chrome for the "Allow remote debugging?" prompt, attributes it to the connecting
 /// client's ancestry chain, and either auto-approves (saved rule) or asks the user.
 public final class ChromeWatcher {
@@ -13,8 +42,13 @@ public final class ChromeWatcher {
     public let port: Int
     public let pollInterval: TimeInterval
     public private(set) var status: Status = .stopped
+    public private(set) var chromeHealth: ChromeHealth = .chromeNotRunning
     /// Invoked on the main queue whenever the watcher status changes.
     public var onStatusChange: ((Status) -> Void)?
+    /// Invoked on the main queue whenever Chrome's running/port-listening health changes.
+    public var onChromeHealthChange: ((ChromeHealth) -> Void)?
+    /// Invoked on the main queue whenever a prompt decision is applied.
+    public var onActivity: ((WatcherActivity) -> Void)?
 
     private let controller: ChromePromptControlling
     private let connections: ConnectionListing
@@ -29,10 +63,13 @@ public final class ChromeWatcher {
     private let returnToQueue: (@escaping () -> Void) -> Void
     private let queue: DispatchQueue
     private var timer: DispatchSourceTimer?
+    private var currentTimerInterval: TimeInterval = 0
+    private var scheduleTimerEnabled = false
 
     private var trusted = false
     private var paused = false
     private var running = false
+    private var chromeLikelyRunning = true
     /// Baseline must be re-snapshotted before attributing anything (start, resume, permission
     /// regained, Chrome relaunched, or Chrome was not running).
     private var needsBaselineReset = true
@@ -106,28 +143,39 @@ public final class ChromeWatcher {
         queue.async { [weak self] in self?.setPausedOnQueue(paused) }
     }
 
+    /// Notifies the watcher of Chrome app launch/termination from `NSWorkspace` so polling
+    /// stops completely (zero timer wakeups) while Chrome is closed.
+    public func setChromeRunning(_ isRunning: Bool) {
+        queue.async { [weak self] in self?.setChromeRunningOnQueue(isRunning) }
+    }
+
+    /// Requests an immediate out-of-band tick (e.g. triggered by `AXObserver` when Chrome
+    /// creates a sheet), cutting prompt detection latency well below the poll interval.
+    public func nudge() {
+        queue.async { [weak self] in self?.tick(now: Date()) }
+    }
+
     // MARK: - Queue-confined control (internal for tests)
 
     func startOnQueue(scheduleTimer: Bool) {
         guard !running else { return }
         running = true
+        scheduleTimerEnabled = scheduleTimer
+        chromeLikelyRunning = controller.isChromeRunning()
         needsBaselineReset = true
         log.log("event=watcher_started interval_ms=\(Int(pollInterval * 1000)) port=\(port) policy=\(policy.policyURL.path)")
-        if scheduleTimer {
-            let source = DispatchSource.makeTimerSource(queue: queue)
-            source.schedule(deadline: .now(), repeating: pollInterval, leeway: .milliseconds(50))
-            source.setEventHandler { [weak self] in self?.tick(now: Date()) }
-            timer = source
-            source.resume()
+        if !chromeLikelyRunning {
+            updateChromeHealth(.chromeNotRunning)
         }
         refreshStatus()
+        syncTimerOnQueue()
     }
 
     func stopOnQueue() {
         guard running else { return }
         running = false
-        timer?.cancel()
-        timer = nil
+        scheduleTimerEnabled = false
+        cancelTimerOnQueue()
         if case .awaitingDecision = session {
             let dismiss = dismissUserAlert
             deliverToMain { dismiss() }
@@ -139,14 +187,13 @@ public final class ChromeWatcher {
     func setAccessibilityTrustedOnQueue(_ trusted: Bool) {
         guard self.trusted != trusted else { return }
         self.trusted = trusted
+        needsBaselineReset = true
         if !trusted {
-            needsBaselineReset = true
             dismissPendingAlert()
             session = .idle
-        } else {
-            needsBaselineReset = true
         }
         refreshStatus()
+        syncTimerOnQueue()
     }
 
     func setPausedOnQueue(_ paused: Bool) {
@@ -159,6 +206,52 @@ public final class ChromeWatcher {
             session = .idle
         }
         refreshStatus()
+        syncTimerOnQueue()
+    }
+
+    func setChromeRunningOnQueue(_ isRunning: Bool) {
+        guard chromeLikelyRunning != isRunning else { return }
+        chromeLikelyRunning = isRunning
+        needsBaselineReset = true
+        if !isRunning {
+            dismissPendingAlert()
+            session = .idle
+            updateChromeHealth(.chromeNotRunning)
+        }
+        syncTimerOnQueue()
+    }
+
+    /// True when the background polling timer is currently armed (internal for tests).
+    var isTimerActive: Bool { timer != nil }
+
+    private func syncTimerOnQueue() {
+        guard scheduleTimerEnabled, running, trusted, !paused, chromeLikelyRunning else {
+            cancelTimerOnQueue()
+            return
+        }
+        let desiredInterval: TimeInterval
+        if chromeHealth == .debugPortInactive {
+            desiredInterval = max(pollInterval * 5, 1.5)
+        } else {
+            desiredInterval = pollInterval
+        }
+        if timer != nil, abs(currentTimerInterval - desiredInterval) < 0.001 {
+            return
+        }
+        cancelTimerOnQueue()
+        let source = DispatchSource.makeTimerSource(queue: queue)
+        let leewayMs = desiredInterval >= 1.0 ? 250 : 80
+        source.schedule(deadline: .now(), repeating: desiredInterval, leeway: .milliseconds(leewayMs))
+        source.setEventHandler { [weak self] in self?.tick(now: Date()) }
+        timer = source
+        currentTimerInterval = desiredInterval
+        source.resume()
+    }
+
+    private func cancelTimerOnQueue() {
+        timer?.cancel()
+        timer = nil
+        currentTimerInterval = 0
     }
 
     private func dismissPendingAlert() {
@@ -181,11 +274,12 @@ public final class ChromeWatcher {
             return
         }
 
-        // Chrome not running: no prompt and no clients; skip both AX and lsof.
+        // Chrome not running: no prompt and no clients; skip both AX and connection probes.
         guard controller.isChromeRunning() else {
             needsBaselineReset = true
             dismissPendingAlert()
             session = .idle
+            updateChromeHealth(.chromeNotRunning)
             return
         }
 
@@ -194,6 +288,13 @@ public final class ChromeWatcher {
         let prompt = controller.currentPrompt()
         logSheetDiagnostics(prompt: prompt)
         let snapshot = connections.establishedClients()
+
+        if let listening = connections.isDebugPortListening() {
+            updateChromeHealth(listening ? .watching : .debugPortInactive)
+        } else {
+            updateChromeHealth(.watching)
+        }
+        syncTimerOnQueue()
 
         if needsBaselineReset {
             tracker.reset(to: snapshot)
@@ -278,7 +379,10 @@ public final class ChromeWatcher {
             logRequester(requester)
         }
         if requesters.allSatisfy({ $0.matchedRule != nil }) {
-            coordinator.autoAllow(requesters: requesters, prompt: prompt)
+            let result = coordinator.autoAllow(requesters: requesters, prompt: prompt)
+            if result == .dismissed || result == .dismissedWithFallback {
+                emitActivity(kind: .autoAllowed, requesters: requesters)
+            }
             session = .acted(prompt)
         } else {
             let request = UnknownRequest(prompt: prompt, requesters: requesters)
@@ -307,11 +411,35 @@ public final class ChromeWatcher {
             session = .idle
             return
         }
-        coordinator.apply(decision: decision, requesters: request.requesters, prompt: request.prompt)
+        let result = coordinator.apply(decision: decision, requesters: request.requesters, prompt: request.prompt)
+        if result == .dismissed || result == .dismissedWithFallback {
+            let kind: WatcherActivity.Kind
+            switch decision {
+            case .allowOnce: kind = .allowedOnce
+            case .alwaysAllow: kind = .alwaysAllowed
+            case .deny: kind = .denied
+            }
+            emitActivity(kind: kind, requesters: request.requesters)
+        }
         session = .acted(request.prompt)
     }
 
     // MARK: - Helpers
+
+    private func emitActivity(kind: WatcherActivity.Kind, requesters: [RequesterChain]) {
+        guard let callback = onActivity else { return }
+        let labels = requesters.map { requester -> String in
+            if let rule = requester.matchedRule { return rule.title }
+            if let initiator = requester.identity.initiatorValue {
+                return initiator.hasPrefix("/") ? (initiator as NSString).lastPathComponent : initiator
+            }
+            return requester.identity.displayNames.first ?? "pid \(requester.pid)"
+        }
+        let summary = labels.joined(separator: ", ")
+        let detail = requesters.first?.identity.initiatorValue ?? requesters.first?.identity.displayNames.joined(separator: " → ")
+        let activity = WatcherActivity(kind: kind, summary: summary, detail: detail)
+        deliverToMain { callback(activity) }
+    }
 
     private func logSheetDiagnostics(prompt: PromptSnapshot?) {
         if controller.lastSheetScanTruncated, !loggedSheetScanTruncated {
@@ -382,5 +510,12 @@ public final class ChromeWatcher {
         log.log("event=status status=\(newStatus)")
         let callback = onStatusChange
         deliverToMain { callback?(newStatus) }
+    }
+
+    private func updateChromeHealth(_ newHealth: ChromeHealth) {
+        guard newHealth != chromeHealth else { return }
+        chromeHealth = newHealth
+        let callback = onChromeHealthChange
+        deliverToMain { callback?(newHealth) }
     }
 }

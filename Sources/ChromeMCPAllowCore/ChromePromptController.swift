@@ -176,16 +176,14 @@ public final class ChromeAccessibilityController: ChromePromptControlling {
                 ?? Self.runningChromeApplications().first
         else { return .notDismissed }
 
-        if Thread.isMainThread {
-            _ = app.activate(options: [.activateAllWindows])
-        } else {
-            _ = DispatchQueue.main.sync {
-                app.activate(options: [.activateAllWindows])
-            }
+        _ = Self.runOnMain(timeout: 1.0) {
+            app.activate(options: [.activateAllWindows])
         }
         Thread.sleep(forTimeInterval: 0.15)
 
-        let frontmostBundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        let frontmostBundleID: String? = Self.runOnMain(timeout: 1.0) {
+            NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        } ?? nil
         guard Self.shouldPostEscape(frontmostBundleIdentifier: frontmostBundleID) else {
             return .skippedNotFrontmost
         }
@@ -206,6 +204,9 @@ public final class ChromeAccessibilityController: ChromePromptControlling {
         var found: (pid_t, LocatedPrompt)?
 
         for app in apps {
+            if let catalog = localization as? ChromeLocalizationCatalog {
+                catalog.refreshIfNeeded(forChromePID: app.processIdentifier)
+            }
             let scan = Self.scanChrome(pid: app.processIdentifier, localization: localization)
             for title in scan.observedSheetTitles where titlesSeen.insert(title).inserted {
                 titles.append(title)
@@ -278,5 +279,79 @@ public final class ChromeAccessibilityController: ChromePromptControlling {
         stateLock.lock()
         defer { stateLock.unlock() }
         return body()
+    }
+
+    private static func runOnMain<T>(timeout: TimeInterval, _ work: @escaping () -> T) -> T? {
+        if Thread.isMainThread {
+            return work()
+        }
+        let semaphore = DispatchSemaphore(value: 0)
+        var result: T?
+        DispatchQueue.main.async {
+            result = work()
+            semaphore.signal()
+        }
+        let waitResult = semaphore.wait(timeout: .now() + timeout)
+        return waitResult == .success ? result : nil
+    }
+}
+
+/// Lightweight main-thread `AXObserver` that listens for Chrome's `kAXSheetCreatedNotification`
+/// so the watcher wakes up immediately (~20 ms) when a prompt sheet appears instead of waiting
+/// for the next polling interval. Must be controlled from the main thread.
+public final class ChromeSheetObserver {
+    private var observer: AXObserver?
+    private var observedPID: pid_t = 0
+    private let onSheetCreated: () -> Void
+
+    public init(onSheetCreated: @escaping () -> Void) {
+        self.onSheetCreated = onSheetCreated
+    }
+
+    deinit {
+        detach()
+    }
+
+    /// Attaches to the given Chrome PID if not already attached. Safe to call repeatedly.
+    public func attach(to pid: pid_t) {
+        guard pid > 0 else {
+            detach()
+            return
+        }
+        if observedPID == pid, observer != nil { return }
+        detach()
+
+        var created: AXObserver?
+        let callback: AXObserverCallback = { _, _, _, refcon in
+            guard let refcon else { return }
+            let box = Unmanaged<ChromeSheetObserver>.fromOpaque(refcon).takeUnretainedValue()
+            box.onSheetCreated()
+        }
+        guard AXObserverCreate(pid, callback, &created) == .success, let obs = created else {
+            return
+        }
+        let appElement = AXUIElementCreateApplication(pid)
+        let refcon = Unmanaged.passUnretained(self).toOpaque()
+        let err = AXObserverAddNotification(obs, appElement, kAXSheetCreatedNotification as CFString, refcon)
+        guard err == .success || err == .notificationAlreadyRegistered else {
+            return
+        }
+        CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), .defaultMode)
+        observer = obs
+        observedPID = pid
+    }
+
+    public func detach() {
+        guard let obs = observer else {
+            observedPID = 0
+            return
+        }
+        if observedPID > 0 {
+            let appElement = AXUIElementCreateApplication(observedPID)
+            AXObserverRemoveNotification(obs, appElement, kAXSheetCreatedNotification as CFString)
+        }
+        CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), .defaultMode)
+        observer = nil
+        observedPID = 0
     }
 }

@@ -1,74 +1,192 @@
 import AppKit
 import ChromeMCPAllowCore
 import Foundation
+import ServiceManagement
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem!
     private var statusMenu: NSMenu!
     private let policyStore = PolicyStore()
     private let log = AppLog()
+    private var instanceLock: SingleInstanceLock?
+    private var policyFileWatcher: PolicyFileWatcher?
+    private var sheetObserver: ChromeSheetObserver?
     private var watcher: ChromeWatcher!
+    private var workspaceObservers: [NSObjectProtocol] = []
+
     private var status: ChromeWatcher.Status = .stopped
+    private var chromeHealth: ChromeHealth = .chromeNotRunning
+    private var policyLoadError: String?
     private var paused = false
     private var lastTrusted = false
     private var permissionTimer: Timer?
+    private var permissionTimerInterval: TimeInterval = 0
+    private var autoAllowFlashTimer: Timer?
+    private var isFlashingAutoAllow = false
 
-    private var activeAlert: NSAlert?
-    private var alertResolution: ((Decision?) -> Void)?
-    private var alertDismissedByWatcher = false
+    private var recentActivities: [WatcherActivity] = []
+    private let maxRecentActivities = 10
+
+    private let requestPanel = RequestPanelController()
+
+    private static let ruleDateFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateStyle = .medium
+        formatter.timeStyle = .short
+        return formatter
+    }()
+
+    private static let activityTimeFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm:ss"
+        return formatter
+    }()
 
     // MARK: - Lifecycle
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
+
+        let lock = SingleInstanceLock(policyURL: policyStore.policyURL)
+        if !lock.acquire() {
+            log.log("event=duplicate_instance_exit pid=\(getpid()) policy=\(policyStore.policyURL.path)")
+            NSApp.terminate(nil)
+            return
+        }
+        instanceLock = lock
+
         setupStatusItem()
 
         do {
             try policyStore.load()
+            policyLoadError = nil
         } catch {
+            policyLoadError = error.localizedDescription
             log.log("event=policy_load_failed path=\(policyStore.policyURL.path) error=\(error.localizedDescription)")
         }
         log.log(
             "event=app_started pid=\(getpid()) policy=\(policyStore.policyURL.path) log=\(log.fileURL.path)")
 
         let controller = ChromeAccessibilityController()
-        let connections = LsofConnectionLister(port: 9222)
+        let connections = LibprocConnectionLister(port: 9222)
         watcher = ChromeWatcher(
             controller: controller,
             connections: connections,
             policy: policyStore,
             log: log,
             askUser: { [weak self] request, completion in
-                self?.presentAlert(for: request, completion: completion)
+                self?.presentRequestPanel(for: request, completion: completion)
             },
             dismissUserAlert: { [weak self] in
-                self?.dismissActiveAlert()
+                self?.dismissActivePanel()
             }
         )
         watcher.onStatusChange = { [weak self] newStatus in
             self?.status = newStatus
             self?.updateStatusItem()
         }
+        watcher.onChromeHealthChange = { [weak self] newHealth in
+            self?.chromeHealth = newHealth
+            self?.updateStatusItem()
+        }
+        watcher.onActivity = { [weak self] activity in
+            self?.recordActivity(activity)
+        }
+
+        sheetObserver = ChromeSheetObserver { [weak self] in
+            self?.watcher?.nudge()
+        }
+
+        setupWorkspaceObservers()
+        setupPolicyFileWatcher()
 
         lastTrusted = Permission.hasAccessibility
         watcher.setAccessibilityTrusted(lastTrusted)
+        syncChromeRunningState()
         watcher.start()
         if !lastTrusted {
             Permission.requestAccessibility()
         }
 
-        permissionTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
-            self?.checkPermission()
-        }
+        schedulePermissionTimer(trusted: lastTrusted)
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         permissionTimer?.invalidate()
         permissionTimer = nil
+        autoAllowFlashTimer?.invalidate()
+        autoAllowFlashTimer = nil
+        sheetObserver?.detach()
+        sheetObserver = nil
+        policyFileWatcher?.stop()
+        policyFileWatcher = nil
+        for token in workspaceObservers {
+            NSWorkspace.shared.notificationCenter.removeObserver(token)
+        }
+        workspaceObservers.removeAll()
         watcher?.stop()
+        instanceLock?.release()
     }
 
-    // MARK: - Permission monitoring
+    // MARK: - Workspace, Policy & Permission monitoring
+
+    private func setupWorkspaceObservers() {
+        let nc = NSWorkspace.shared.notificationCenter
+        let launchToken = nc.addObserver(
+            forName: NSWorkspace.didLaunchApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                app.bundleIdentifier == ChromeAccessibilityController.chromeBundleIdentifier
+            else { return }
+            self?.syncChromeRunningState()
+        }
+        let termToken = nc.addObserver(
+            forName: NSWorkspace.didTerminateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                app.bundleIdentifier == ChromeAccessibilityController.chromeBundleIdentifier
+            else { return }
+            self?.syncChromeRunningState()
+        }
+        workspaceObservers = [launchToken, termToken]
+    }
+
+    private func syncChromeRunningState() {
+        let runningChrome = ChromeAccessibilityController.runningChromeApplications()
+        let isRunning = !runningChrome.isEmpty
+        watcher?.setChromeRunning(isRunning)
+        if lastTrusted, let pid = runningChrome.first?.processIdentifier {
+            sheetObserver?.attach(to: pid)
+        } else {
+            sheetObserver?.detach()
+        }
+    }
+
+    private func setupPolicyFileWatcher() {
+        let fileWatcher = PolicyFileWatcher(policyURL: policyStore.policyURL) { [weak self] in
+            self?.reloadPolicyFromDisk(showErrorAlert: false, source: "auto")
+        }
+        fileWatcher.start()
+        policyFileWatcher = fileWatcher
+    }
+
+    private func schedulePermissionTimer(trusted: Bool) {
+        // Poll every 1s while waiting for the user to grant permission, then relax to 4s with
+        // generous tolerance once trusted so the main run loop stays quiet.
+        let interval: TimeInterval = trusted ? 4.0 : 1.0
+        guard abs(permissionTimerInterval - interval) > 0.01 else { return }
+        permissionTimer?.invalidate()
+        permissionTimerInterval = interval
+        let timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
+            self?.checkPermission()
+        }
+        timer.tolerance = trusted ? 1.0 : 0.2
+        permissionTimer = timer
+    }
 
     private func checkPermission() {
         let trusted = Permission.hasAccessibility
@@ -76,6 +194,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         lastTrusted = trusted
         log.log("event=permission_changed trusted=\(trusted)")
         watcher.setAccessibilityTrusted(trusted)
+        syncChromeRunningState()
+        schedulePermissionTimer(trusted: trusted)
+    }
+
+    // MARK: - Recent activity & feedback
+
+    private func recordActivity(_ activity: WatcherActivity) {
+        recentActivities.insert(activity, at: 0)
+        if recentActivities.count > maxRecentActivities {
+            recentActivities.removeLast(recentActivities.count - maxRecentActivities)
+        }
+        if activity.kind == .alwaysAllowed {
+            policyFileWatcher?.noteInternalChange()
+        }
+        if activity.kind == .autoAllowed {
+            flashAutoAllowIcon()
+        }
+    }
+
+    private func flashAutoAllowIcon() {
+        autoAllowFlashTimer?.invalidate()
+        isFlashingAutoAllow = true
+        updateStatusItem()
+        autoAllowFlashTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: false) { [weak self] _ in
+            self?.isFlashingAutoAllow = false
+            self?.updateStatusItem()
+        }
     }
 
     // MARK: - Menu bar
@@ -91,11 +236,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func updateStatusItem() {
         let symbolName: String
-        switch status {
-        case .watching: symbolName = "checkmark.shield"
-        case .paused: symbolName = "pause.circle"
-        case .needsAccessibilityPermission: symbolName = "exclamationmark.triangle"
-        case .stopped: symbolName = "shield.slash"
+        if policyLoadError != nil {
+            symbolName = "exclamationmark.triangle"
+        } else {
+            switch status {
+            case .needsAccessibilityPermission:
+                symbolName = "exclamationmark.triangle"
+            case .paused:
+                symbolName = "pause.circle"
+            case .stopped:
+                symbolName = "shield.slash"
+            case .watching:
+                switch chromeHealth {
+                case .chromeNotRunning:
+                    symbolName = "shield"
+                case .debugPortInactive:
+                    symbolName = "exclamationmark.shield"
+                case .watching:
+                    symbolName = isFlashingAutoAllow ? "checkmark.shield.fill" : "checkmark.shield"
+                }
+            }
         }
         let image = NSImage(systemSymbolName: symbolName, accessibilityDescription: "ChromeMCPAllow")
         image?.isTemplate = true
@@ -105,10 +265,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func statusTitle() -> String {
         switch status {
-        case .watching: return "Watching Chrome for prompts"
-        case .paused: return "Paused"
-        case .needsAccessibilityPermission: return "Accessibility permission required"
-        case .stopped: return "Not watching"
+        case .needsAccessibilityPermission:
+            return "Accessibility permission required"
+        case .paused:
+            return "Paused"
+        case .stopped:
+            return "Not watching"
+        case .watching:
+            switch chromeHealth {
+            case .chromeNotRunning:
+                return "Waiting for Google Chrome"
+            case .debugPortInactive:
+                return "Chrome debugging port (9222) inactive"
+            case .watching:
+                return "Watching Chrome (127.0.0.1:9222)"
+            }
         }
     }
 
@@ -119,14 +290,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusLine.isEnabled = false
         menu.addItem(statusLine)
 
+        if let errorText = policyLoadError {
+            let warn = NSMenuItem(
+                title: "Policy File Error — Click to Open",
+                action: #selector(openPolicyFile),
+                keyEquivalent: ""
+            )
+            warn.target = self
+            warn.toolTip = errorText
+            warn.image = symbolImage("exclamationmark.triangle")
+            menu.addItem(warn)
+        }
+
         if status == .needsAccessibilityPermission {
             let grant = NSMenuItem(
-                title: "Grant Accessibility Permission…", action: #selector(grantAccessibility), keyEquivalent: "")
+                title: "Grant Accessibility Permission…",
+                action: #selector(grantAccessibility),
+                keyEquivalent: ""
+            )
             grant.target = self
+            grant.image = symbolImage("lock.shield")
             menu.addItem(grant)
         }
         menu.addItem(.separator())
 
+        // Allow Rules
         let rules = policyStore.rules
         let rulesHeader = NSMenuItem(title: "Allow Rules (\(rules.count))", action: nil, keyEquivalent: "")
         rulesHeader.isEnabled = false
@@ -144,20 +332,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         menu.addItem(.separator())
 
+        // Recent Activity submenu
+        let activityItem = NSMenuItem(
+            title: "Recent Activity (\(recentActivities.count))", action: nil, keyEquivalent: "")
+        activityItem.image = symbolImage("clock.arrow.circlepath")
+        activityItem.submenu = recentActivitySubmenu()
+        menu.addItem(activityItem)
+
+        menu.addItem(.separator())
+
+        // Policy & Log actions
         let openPolicy = NSMenuItem(
-            title: "Open Policy File", action: #selector(openPolicyFile), keyEquivalent: "")
+            title: "Open Policy File", action: #selector(openPolicyFile), keyEquivalent: ",")
         openPolicy.target = self
+        openPolicy.image = symbolImage("doc.text")
         menu.addItem(openPolicy)
 
-        let reload = NSMenuItem(title: "Reload Policy", action: #selector(reloadPolicy), keyEquivalent: "")
+        let openLog = NSMenuItem(
+            title: "Open Log File", action: #selector(openLogFile), keyEquivalent: "l")
+        openLog.target = self
+        openLog.image = symbolImage("text.alignleft")
+        menu.addItem(openLog)
+
+        let reload = NSMenuItem(
+            title: "Reload Policy", action: #selector(reloadPolicy), keyEquivalent: "r")
         reload.target = self
+        reload.image = symbolImage("arrow.clockwise")
         menu.addItem(reload)
 
         menu.addItem(.separator())
 
+        // Launch at Login (only meaningful when running from an .app bundle)
+        if isRunningFromAppBundle {
+            let loginItem = NSMenuItem(
+                title: "Launch at Login", action: #selector(toggleLaunchAtLogin), keyEquivalent: "")
+            loginItem.target = self
+            loginItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
+            menu.addItem(loginItem)
+        }
+
         let pauseItem = NSMenuItem(
-            title: paused ? "Resume Watching" : "Pause Watching", action: #selector(togglePause), keyEquivalent: "")
+            title: paused ? "Resume Watching" : "Pause Watching",
+            action: #selector(togglePause),
+            keyEquivalent: "p"
+        )
         pauseItem.target = self
+        pauseItem.image = symbolImage(paused ? "play.circle" : "pause.circle")
         menu.addItem(pauseItem)
 
         let quit = NSMenuItem(
@@ -165,14 +385,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(quit)
     }
 
+    private func symbolImage(_ name: String) -> NSImage? {
+        let image = NSImage(systemSymbolName: name, accessibilityDescription: nil)
+        image?.isTemplate = true
+        return image
+    }
+
+    private var isRunningFromAppBundle: Bool {
+        Bundle.main.bundlePath.hasSuffix(".app")
+    }
+
     private func ruleTitle(_ rule: AllowRule) -> String {
         let name = rule.title
         switch rule.kind {
         case .chainSignature:
             return "\(name) [\(rule.value.prefix(12))…]"
-        case .executablePath, .processTitle:
+        case .executablePath:
+            let short = abbreviateAndTruncatePath(rule.value, maxLength: 42)
+            return name == short ? name : "\(name) — \(short)"
+        case .processTitle:
             return name == rule.value ? name : "\(name) — \(rule.value)"
         }
+    }
+
+    private func abbreviateAndTruncatePath(_ path: String, maxLength: Int) -> String {
+        let shortened = RequestPanelController.abbreviateHomePath(path)
+        guard shortened.count > maxLength, maxLength >= 10 else { return shortened }
+        let keepHead = (maxLength - 1) / 2
+        let keepTail = maxLength - 1 - keepHead
+        return "\(shortened.prefix(keepHead))…\(shortened.suffix(keepTail))"
     }
 
     private func ruleSubmenu(for rule: AllowRule) -> NSMenu {
@@ -180,25 +421,84 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let kindItem = NSMenuItem(title: "Kind: \(rule.kind.rawValue)", action: nil, keyEquivalent: "")
         kindItem.isEnabled = false
         submenu.addItem(kindItem)
+
         let valueItem = NSMenuItem(title: "Value: \(rule.value)", action: nil, keyEquivalent: "")
         valueItem.isEnabled = false
         submenu.addItem(valueItem)
+
         if let createdAt = rule.createdAt {
-            let createdItem = NSMenuItem(
-                title: "Added: \(ISO8601DateFormatter().string(from: createdAt))", action: nil, keyEquivalent: "")
+            let formatted = Self.ruleDateFormatter.string(from: createdAt)
+            let createdItem = NSMenuItem(title: "Added: \(formatted)", action: nil, keyEquivalent: "")
             createdItem.isEnabled = false
             submenu.addItem(createdItem)
         }
         submenu.addItem(.separator())
+
+        let copyItem = NSMenuItem(title: "Copy Value", action: #selector(copyRuleValueAction(_:)), keyEquivalent: "")
+        copyItem.target = self
+        copyItem.representedObject = rule.value
+        copyItem.image = symbolImage("doc.on.doc")
+        submenu.addItem(copyItem)
+
         let removeItem = NSMenuItem(title: "Remove Rule", action: #selector(removeRuleAction(_:)), keyEquivalent: "")
         removeItem.target = self
         removeItem.representedObject = rule.key
+        removeItem.image = symbolImage("trash")
         submenu.addItem(removeItem)
         return submenu
     }
 
+    private func recentActivitySubmenu() -> NSMenu {
+        let submenu = NSMenu()
+        if recentActivities.isEmpty {
+            let empty = NSMenuItem(title: "No activity yet", action: nil, keyEquivalent: "")
+            empty.isEnabled = false
+            submenu.addItem(empty)
+            return submenu
+        }
+        for activity in recentActivities {
+            let time = Self.activityTimeFormatter.string(from: activity.timestamp)
+            let verb: String
+            let iconName: String
+            switch activity.kind {
+            case .autoAllowed:
+                verb = "Auto-allowed"
+                iconName = "checkmark.shield"
+            case .allowedOnce:
+                verb = "Allowed once"
+                iconName = "checkmark.circle"
+            case .alwaysAllowed:
+                verb = "Always allowed"
+                iconName = "checkmark.seal"
+            case .denied:
+                verb = "Denied"
+                iconName = "xmark.circle"
+            }
+            let item = NSMenuItem(
+                title: "\(time) · \(verb) \(activity.summary)", action: nil, keyEquivalent: "")
+            item.isEnabled = false
+            item.image = symbolImage(iconName)
+            item.toolTip = activity.detail
+            submenu.addItem(item)
+        }
+        submenu.addItem(.separator())
+        let clear = NSMenuItem(title: "Clear History", action: #selector(clearRecentActivity), keyEquivalent: "")
+        clear.target = self
+        submenu.addItem(clear)
+        return submenu
+    }
+
+    // MARK: - Menu Actions
+
     @objc private func grantAccessibility() {
-        Permission.requestAccessibility()
+        Permission.openAccessibilitySettings()
+    }
+
+    @objc private func copyRuleValueAction(_ sender: NSMenuItem) {
+        guard let value = sender.representedObject as? String else { return }
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(value, forType: .string)
     }
 
     @objc private func removeRuleAction(_ sender: NSMenuItem) {
@@ -207,28 +507,71 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         else { return }
         do {
             try policyStore.remove(rule)
+            policyFileWatcher?.noteInternalChange()
             log.log("event=rule_removed rule=\(rule.key)")
         } catch {
             log.log("event=rule_remove_failed rule=\(rule.key) error=\(error.localizedDescription)")
+            presentErrorAlert(title: "Could Not Remove Rule", message: error.localizedDescription)
         }
     }
 
     @objc private func openPolicyFile() {
         do {
             try policyStore.ensureFileExists()
+            policyFileWatcher?.noteInternalChange()
             NSWorkspace.shared.open(policyStore.policyURL)
         } catch {
             log.log("event=open_policy_failed error=\(error.localizedDescription)")
+            presentErrorAlert(title: "Could Not Open Policy File", message: error.localizedDescription)
         }
     }
 
+    @objc private func openLogFile() {
+        log.ensureFileExists()
+        NSWorkspace.shared.open(log.fileURL)
+    }
+
     @objc private func reloadPolicy() {
+        reloadPolicyFromDisk(showErrorAlert: true, source: "manual")
+    }
+
+    private func reloadPolicyFromDisk(showErrorAlert: Bool, source: String) {
         do {
             try policyStore.load()
-            log.log("event=policy_reloaded rules=\(policyStore.rules.count)")
+            policyLoadError = nil
+            updateStatusItem()
+            log.log("event=policy_reloaded source=\(source) rules=\(policyStore.rules.count)")
         } catch {
-            log.log("event=policy_reload_failed error=\(error.localizedDescription)")
+            policyLoadError = error.localizedDescription
+            updateStatusItem()
+            log.log("event=policy_reload_failed source=\(source) error=\(error.localizedDescription)")
+            if showErrorAlert {
+                presentErrorAlert(title: "Failed to Reload Policy", message: error.localizedDescription)
+            }
         }
+    }
+
+    @objc private func toggleLaunchAtLogin() {
+        let service = SMAppService.mainApp
+        do {
+            if service.status == .enabled {
+                try service.unregister()
+                log.log("event=launch_at_login enabled=false")
+            } else {
+                try service.register()
+                log.log("event=launch_at_login enabled=true")
+            }
+        } catch {
+            log.log("event=launch_at_login_failed error=\(error.localizedDescription)")
+            presentErrorAlert(
+                title: "Launch at Login Failed",
+                message: "Move ChromeMCPAllow.app to /Applications to enable Launch at Login.\n\n\(error.localizedDescription)"
+            )
+        }
+    }
+
+    @objc private func clearRecentActivity() {
+        recentActivities.removeAll()
     }
 
     @objc private func togglePause() {
@@ -236,90 +579,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         watcher.setPaused(paused)
     }
 
-    // MARK: - Unknown request alert
+    private func presentErrorAlert(title: String, message: String) {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = title
+        alert.informativeText = message
+        alert.addButton(withTitle: "OK")
+        NSApp.activate(ignoringOtherApps: true)
+        alert.runModal()
+    }
 
-    private func presentAlert(for request: UnknownRequest, completion: @escaping (Decision?) -> Void) {
-        // The watcher already de-duplicates per prompt; this guards against overlapping alerts.
+    // MARK: - Unknown request confirmation panel
+
+    private func presentRequestPanel(for request: UnknownRequest, completion: @escaping (Decision?) -> Void) {
+        // The watcher already de-duplicates per prompt; this guards against overlapping panels.
         // A dropped request must still resolve its completion, otherwise the watcher session
         // would stay wedged in `.awaitingDecision`.
-        guard activeAlert == nil else {
+        guard !requestPanel.isPresenting else {
             log.log(
-                "event=alert_busy pids=\(request.requesters.map { String($0.pid) }.joined(separator: ",")) generation=\(request.prompt.generation)")
+                "event=alert_busy pids=\(request.requesters.map { String($0.pid) }.joined(separator: ",")) generation=\(request.prompt.generation)"
+            )
             completion(nil)
             return
         }
-        let alert = NSAlert()
-        alert.messageText = "Allow Google Chrome remote debugging?"
-        alert.informativeText = alertBody(for: request)
-        alert.alertStyle = .warning
-        alert.addButton(withTitle: "Allow Once")
-        alert.addButton(withTitle: "Always Allow")
-        alert.addButton(withTitle: "Deny")
-
-        activeAlert = alert
-        alertResolution = completion
-        alertDismissedByWatcher = false
         log.log("event=alert_shown pids=\(request.requesters.map { String($0.pid) }.joined(separator: ","))")
-
-        NSApp.activate(ignoringOtherApps: true)
-        let response = alert.runModal()
-
-        let resolution = alertResolution
-        let dismissedByWatcher = alertDismissedByWatcher
-        activeAlert = nil
-        alertResolution = nil
-        alertDismissedByWatcher = false
-        alert.window.orderOut(nil)
-
-        let decision: Decision?
-        if dismissedByWatcher {
-            decision = nil
-        } else {
-            switch response {
-            case .alertFirstButtonReturn: decision = .allowOnce
-            case .alertSecondButtonReturn: decision = .alwaysAllow
-            default: decision = .deny
-            }
+        requestPanel.present(for: request) { [weak self] decision in
+            self?.log.log("event=alert_answer decision=\(decision?.rawValue ?? "dismissed")")
+            completion(decision)
         }
-        log.log("event=alert_answer decision=\(decision?.rawValue ?? "dismissed")")
-        resolution?(decision)
     }
 
-    private func dismissActiveAlert() {
-        guard activeAlert != nil else { return }
-        alertDismissedByWatcher = true
-        NSApp.stopModal(withCode: .cancel)
-    }
-
-    private func alertBody(for request: UnknownRequest) -> String {
-        var lines: [String] = []
-        lines.append("A process connected to Chrome's remote debugging server (127.0.0.1:9222).")
-        lines.append("Chrome is waiting for permission. Allow only if you recognize the initiating app.")
-        for requester in request.requesters {
-            lines.append("")
-            if let rule = requester.matchedRule {
-                lines.append("Requester PID \(requester.pid) — matches saved rule \(rule.key)")
-            } else {
-                lines.append("Requester PID \(requester.pid) — no matching allow rule")
-            }
-            if let initiator = requester.identity.initiatorValue {
-                lines.append("Initiator: \(initiator)")
-            } else {
-                lines.append("Initiator: none identified (runtime-only chain)")
-            }
-            lines.append("Ancestor chain:")
-            for node in requester.chain {
-                let name = ProcessIdentity.displayName(of: node)
-                let titleSuffix: String
-                if node.processTitle.isEmpty || node.processTitle.hasPrefix("/") || node.processTitle == name {
-                    titleSuffix = ""
-                } else {
-                    titleSuffix = " (\(node.processTitle))"
-                }
-                let executable = node.executablePath.isEmpty ? "(unknown executable)" : node.executablePath
-                lines.append("  • \(name)\(titleSuffix) — \(executable) [pid \(node.pid)]")
-            }
-        }
-        return lines.joined(separator: "\n")
+    private func dismissActivePanel() {
+        requestPanel.dismissFromWatcher()
     }
 }

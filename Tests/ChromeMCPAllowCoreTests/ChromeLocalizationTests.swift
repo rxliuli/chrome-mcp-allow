@@ -225,4 +225,26 @@ final class ChromeLocalizationTests: XCTestCase {
         XCTAssertEqual(unknownTitle.strings.locale, "ja")
         XCTAssertEqual(unknownTitle.strings.allow, "許可する")
     }
+
+    func testNonAlertSheetSkipsFullLocaleScanAndRefreshResetsOnChromeRestart() throws {
+        let root = try makeSyntheticResources()
+        var preferred = ["zh-Hans-SG"]
+        let catalog = ChromeLocalizationCatalog(resourcesRoot: root, languageTagsProvider: { preferred })
+
+        // With allowFullScan == false, a Japanese title does not trigger scanning all packs when
+        // preferred locale is zh_CN.
+        let skipped = catalog.localization(forObservedTitle: "リモート デバッグを許可しますか？", allowFullScan: false)
+        XCTAssertFalse(skipped.titleMatched)
+        XCTAssertEqual(skipped.strings.locale, "zh_CN")
+
+        // When Chrome restarts with a new PID after the user changed Chrome's language to ja-JP,
+        // refreshIfNeeded resets preferred locale resolution.
+        catalog.refreshIfNeeded(forChromePID: 1001)
+        preferred = ["ja-JP"]
+        catalog.refreshIfNeeded(forChromePID: 2002)
+
+        let refreshed = catalog.localization(forObservedTitle: "リモート デバッグを許可しますか？", allowFullScan: false)
+        XCTAssertTrue(refreshed.titleMatched)
+        XCTAssertEqual(refreshed.strings.locale, "ja")
+    }
 }

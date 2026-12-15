@@ -587,4 +587,91 @@ final class ChromeWatcherTests: XCTestCase {
             observed,
             [.needsAccessibilityPermission, .watching, .paused, .watching, .needsAccessibilityPermission, .watching, .stopped])
     }
+
+    func testTimerSuspendsWhenIdlePausedUntrustedOrChromeClosed() {
+        watcher = ChromeWatcher(
+            controller: controller,
+            connections: lister,
+            chainProvider: chains,
+            policy: policy,
+            log: log,
+            pollInterval: 3600,
+            verifyTimeout: 0.15,
+            askUser: alert.ask,
+            dismissUserAlert: alert.dismiss,
+            deliverToMain: { $0() },
+            returnToQueue: { $0() }
+        )
+        watcher.startOnQueue(scheduleTimer: true)
+        XCTAssertFalse(watcher.isTimerActive, "untrusted watcher must not keep a live timer")
+
+        watcher.setAccessibilityTrustedOnQueue(true)
+        XCTAssertTrue(watcher.isTimerActive, "trusted + running + Chrome active arms timer")
+
+        watcher.setPausedOnQueue(true)
+        XCTAssertFalse(watcher.isTimerActive, "paused watcher cancels timer")
+
+        watcher.setPausedOnQueue(false)
+        XCTAssertTrue(watcher.isTimerActive)
+
+        watcher.setChromeRunningOnQueue(false)
+        XCTAssertFalse(watcher.isTimerActive, "closing Chrome cancels timer")
+        XCTAssertEqual(watcher.chromeHealth, .chromeNotRunning)
+
+        watcher.setChromeRunningOnQueue(true)
+        XCTAssertTrue(watcher.isTimerActive, "relaunching Chrome re-arms timer")
+
+        watcher.stopOnQueue()
+        XCTAssertFalse(watcher.isTimerActive)
+    }
+
+    func testActivityAndChromeHealthCallbacksFire() throws {
+        var activities: [WatcherActivity] = []
+        var healthUpdates: [ChromeHealth] = []
+        try policy.add(AllowRule(kind: .processTitle, value: "pi", displayName: "pi"))
+        chains.chains[new.pid] = piChain()
+
+        final class PortAwareLister: ConnectionListing {
+            var clients: [ClientConnection] = []
+            var listening: Bool = false
+            func establishedClients() -> [ClientConnection] { clients }
+            func isDebugPortListening() -> Bool? { listening }
+        }
+        let portLister = PortAwareLister()
+        portLister.clients = [existing]
+
+        watcher = ChromeWatcher(
+            controller: controller,
+            connections: portLister,
+            chainProvider: chains,
+            policy: policy,
+            log: log,
+            pollInterval: 3600,
+            verifyTimeout: 0.15,
+            askUser: alert.ask,
+            dismissUserAlert: alert.dismiss,
+            deliverToMain: { $0() },
+            returnToQueue: { $0() }
+        )
+        watcher.onActivity = { activities.append($0) }
+        watcher.onChromeHealthChange = { healthUpdates.append($0) }
+        watcher.startOnQueue(scheduleTimer: false)
+        watcher.setAccessibilityTrustedOnQueue(true)
+
+        // Port inactive on first tick
+        watcher.tick(now: t0)
+        XCTAssertEqual(watcher.chromeHealth, .debugPortInactive)
+
+        // Port active + known prompt auto-allowed
+        portLister.listening = true
+        portLister.clients = [existing, new]
+        controller.showPrompt()
+        watcher.tick(now: t0.addingTimeInterval(0.3))
+
+        XCTAssertEqual(watcher.chromeHealth, .watching)
+        XCTAssertEqual(healthUpdates, [.debugPortInactive, .watching])
+        XCTAssertEqual(activities.count, 1)
+        XCTAssertEqual(activities.first?.kind, .autoAllowed)
+        XCTAssertEqual(activities.first?.summary, "pi")
+    }
 }

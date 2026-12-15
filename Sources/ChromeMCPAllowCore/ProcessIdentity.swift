@@ -41,6 +41,8 @@ public enum ProcessIdentity {
         "env", "login", "launchd",
         "chrome-devtools-mcp",
         "Terminal", "iTerm", "iTerm2",
+        "Ghostty", "ghostty", "WezTerm", "wezterm-gui", "Warp",
+        "Alacritty", "alacritty", "kitty", "tmux", "screen",
         "python", "python2", "python3", "ruby", "perl", "java", "php",
         "osascript", "uv", "uvx", "pipx",
     ]

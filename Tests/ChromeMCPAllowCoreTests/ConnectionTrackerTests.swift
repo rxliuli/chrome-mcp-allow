@@ -1,3 +1,4 @@
+import Darwin
 import XCTest
 @testable import ChromeMCPAllowCore
 
@@ -289,5 +290,72 @@ final class ConnectionTrackerTests: XCTestCase {
         // A later prompt for the same connection is no longer attributed as fresh.
         let t4 = t3.addingTimeInterval(0.3)
         XCTAssertTrue(tracker.observe([existing, anotherConn], promptVisible: true, now: t4).isEmpty)
+    }
+
+    func testLibprocConnectionListerDetectsLiveLoopbackConnectionAndListenState() throws {
+        // Bind an ephemeral loopback listening socket inside this test process.
+        let serverFD = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        XCTAssertGreaterThanOrEqual(serverFD, 0)
+        defer { Darwin.close(serverFD) }
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+        addr.sin_port = 0
+
+        let bindRes = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                Darwin.bind(serverFD, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        XCTAssertEqual(bindRes, 0)
+        XCTAssertEqual(Darwin.listen(serverFD, 4), 0)
+
+        var boundAddr = sockaddr_in()
+        var boundLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let nameRes = withUnsafeMutablePointer(to: &boundAddr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                Darwin.getsockname(serverFD, sa, &boundLen)
+            }
+        }
+        XCTAssertEqual(nameRes, 0)
+        let port = Int(UInt16(bigEndian: boundAddr.sin_port))
+        XCTAssertGreaterThan(port, 0)
+
+        // Check listening state with zero clients via Tier-1 fast path.
+        let lister = LibprocConnectionLister(
+            port: port,
+            serverPIDsProvider: { [getpid()] }
+        )
+        XCTAssertTrue(lister.establishedClients().isEmpty)
+        XCTAssertEqual(lister.isDebugPortListening(), true)
+
+        // Connect a loopback client socket from this process and accept it.
+        let clientFD = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        XCTAssertGreaterThanOrEqual(clientFD, 0)
+        defer { Darwin.close(clientFD) }
+        let connRes = withUnsafePointer(to: &boundAddr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                Darwin.connect(clientFD, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        XCTAssertEqual(connRes, 0)
+        let acceptedFD = Darwin.accept(serverFD, nil, nil)
+        XCTAssertGreaterThanOrEqual(acceptedFD, 0)
+        defer { Darwin.close(acceptedFD) }
+
+        var clientAddr = sockaddr_in()
+        var clientLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        _ = withUnsafeMutablePointer(to: &clientAddr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                Darwin.getsockname(clientFD, sa, &clientLen)
+            }
+        }
+        let clientPort = Int(UInt16(bigEndian: clientAddr.sin_port))
+
+        // Direct client scan (without excluding our own PID since both ends live in the test process).
+        let scanned = LibprocConnectionLister.scanClientSockets(port: UInt16(port))
+        XCTAssertTrue(scanned.contains(where: { $0.pid == getpid() && $0.localPort == clientPort }))
     }
 }

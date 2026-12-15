@@ -316,4 +316,25 @@ final class PromptLocatorTests: XCTestCase {
         XCTAssertTrue(scan.truncated)
         XCTAssertNil(scan.prompt)
     }
+
+    func testSheetFoundInAXSheetsSkipsWindowChildrenEnumeration() {
+        final class SpyWindowNode: AXTreeNode {
+            let role = "AXWindow"
+            let subrole = ""
+            let title = "Google Chrome"
+            let sheets: [any AXTreeNode]
+            private(set) var childrenAccessCount = 0
+            init(sheets: [any AXTreeNode]) { self.sheets = sheets }
+            var children: [any AXTreeNode] {
+                childrenAccessCount += 1
+                return []
+            }
+            func performPress() -> AXError { .success }
+        }
+        let parts = promptSheet()
+        let window = SpyWindowNode(sheets: [parts.sheet])
+        let located = PromptLocator.locatePrompt(in: [window])
+        XCTAssertNotNil(located)
+        XCTAssertEqual(window.childrenAccessCount, 0, "matching via AXSheets must skip enumerating window children")
+    }
 }

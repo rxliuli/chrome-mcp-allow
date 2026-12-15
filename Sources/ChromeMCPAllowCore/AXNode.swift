@@ -148,75 +148,83 @@ public enum PromptLocator {
             }
         }
 
-        for root in roots {
-            // Only look at sheets attached to the window and at direct AXSheet children.
-            // Other children (web content, toolbar buttons) are never descended into.
-            var candidates: [any AXTreeNode] = root.sheets
-            for child in root.children where child.role == sheetRole {
-                candidates.append(child)
+        func inspect(sheet: any AXTreeNode) -> PromptScanResult? {
+            let title = sheet.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            noteTitle(title)
+
+            var collector = ButtonCollector(budget: maxSheetNodes)
+            collector.walk(sheet)
+            if collector.truncated { truncated = true }
+            let buttons = collector.buttons
+
+            // Primary: alert-dialog structure with heading/static text and the three AXPress buttons.
+            let structural =
+                collector.hasAlertDialogGroup && buttons.count == 3
+                && (collector.hasHeading || collector.staticTextCount >= 1)
+
+            // Only scan all installed locale.pak files when the sheet actually resembles a
+            // remote-debugging alert (avoids loading ~50 paks for unrelated Print/Save sheets).
+            let allowFullLocaleScan = structural || buttons.count == 3
+            let localizationResult = localization.localization(
+                forObservedTitle: title, allowFullScan: allowFullLocaleScan)
+            let strings = localizationResult.strings
+            let titleMatched = localizationResult.titleMatched
+
+            guard structural || titleMatched else { return nil }
+
+            let allowCandidates = [strings.allow, LocalizedPromptStrings.english.allow]
+            let cancelCandidates = [strings.cancel, LocalizedPromptStrings.english.cancel]
+            var allowButton = buttons.first { button in
+                allowCandidates.contains { titlesEqual(button.title, $0) }
             }
-            for sheet in candidates {
-                let title = sheet.title.trimmingCharacters(in: .whitespacesAndNewlines)
-                noteTitle(title)
+            var cancelButton = buttons.first { button in
+                cancelCandidates.contains { titlesEqual(button.title, $0) }
+            }
+            let allowByLocalizedStrings = allowButton != nil
+            let cancelByLocalizedStrings = cancelButton != nil
 
-                var collector = ButtonCollector(budget: maxSheetNodes)
-                collector.walk(sheet)
-                if collector.truncated { truncated = true }
-                let buttons = collector.buttons
+            if allowButton == nil || cancelButton == nil, buttons.count == 3 {
+                // Localized labels unknown or locale data unavailable: Chrome lays the
+                // buttons out in a fixed AX order in every tested locale (including RTL):
+                // [Turn off in settings, Cancel, Allow].
+                if cancelButton == nil { cancelButton = buttons[1] }
+                if allowButton == nil { allowButton = buttons[2] }
+            }
+            guard allowButton != nil || cancelButton != nil else { return nil }
 
-                let localizationResult = localization.localization(forObservedTitle: title)
-                let strings = localizationResult.strings
-                let titleMatched = localizationResult.titleMatched
+            let matchKind: PromptMatchKind
+            if localizationResult.source == "pak",
+                allowByLocalizedStrings || cancelByLocalizedStrings || titleMatched
+            {
+                matchKind = .pak
+            } else if titleMatched {
+                matchKind = .title
+            } else {
+                matchKind = .structure
+            }
 
-                let allowCandidates = [strings.allow, LocalizedPromptStrings.english.allow]
-                let cancelCandidates = [strings.cancel, LocalizedPromptStrings.english.cancel]
-                var allowButton = buttons.first { button in
-                    allowCandidates.contains { titlesEqual(button.title, $0) }
-                }
-                var cancelButton = buttons.first { button in
-                    cancelCandidates.contains { titlesEqual(button.title, $0) }
-                }
-                let allowByLocalizedStrings = allowButton != nil
-                let cancelByLocalizedStrings = cancelButton != nil
+            return PromptScanResult(
+                prompt: LocatedPrompt(
+                    sheet: sheet,
+                    sheetTitle: title,
+                    allowButton: allowButton?.node,
+                    cancelButton: cancelButton?.node,
+                    matchKind: matchKind,
+                    locale: strings.locale,
+                    allowButtonTitle: allowButton?.title,
+                    cancelButtonTitle: cancelButton?.title),
+                observedSheetTitles: observedTitles,
+                truncated: truncated)
+        }
 
-                // Primary: alert-dialog structure with heading/static text and the three AXPress buttons.
-                let structural =
-                    collector.hasAlertDialogGroup && buttons.count == 3
-                    && (collector.hasHeading || collector.staticTextCount >= 1)
-                guard structural || titleMatched else { continue }
-
-                if allowButton == nil || cancelButton == nil, buttons.count == 3 {
-                    // Localized labels unknown or locale data unavailable: Chrome lays the
-                    // buttons out in a fixed AX order in every tested locale (including RTL):
-                    // [Turn off in settings, Cancel, Allow].
-                    if cancelButton == nil { cancelButton = buttons[1] }
-                    if allowButton == nil { allowButton = buttons[2] }
-                }
-                guard allowButton != nil || cancelButton != nil else { continue }
-
-                let matchKind: PromptMatchKind
-                if localizationResult.source == "pak",
-                    allowByLocalizedStrings || cancelByLocalizedStrings || titleMatched
-                {
-                    matchKind = .pak
-                } else if titleMatched {
-                    matchKind = .title
-                } else {
-                    matchKind = .structure
-                }
-
-                return PromptScanResult(
-                    prompt: LocatedPrompt(
-                        sheet: sheet,
-                        sheetTitle: title,
-                        allowButton: allowButton?.node,
-                        cancelButton: cancelButton?.node,
-                        matchKind: matchKind,
-                        locale: strings.locale,
-                        allowButtonTitle: allowButton?.title,
-                        cancelButtonTitle: cancelButton?.title),
-                    observedSheetTitles: observedTitles,
-                    truncated: truncated)
+        for root in roots {
+            // Check AXSheets first: when the sheet is found there, skip enumerating root.children
+            // altogether (avoids per-child cross-process AX IPC on every window).
+            for sheet in root.sheets {
+                if let match = inspect(sheet: sheet) { return match }
+            }
+            for child in root.children where child.role == sheetRole {
+                if let match = inspect(sheet: child) { return match }
             }
         }
         return PromptScanResult(prompt: nil, observedSheetTitles: observedTitles, truncated: truncated)

@@ -46,11 +46,16 @@ public struct AllowRule: Codable, Equatable, Hashable {
 
     /// True when this rule authorizes a client with the given ancestry chain.
     public func matches(chain: [ProcessNode]) -> Bool {
+        matches(chain: chain, preResolvedRulePath: nil)
+    }
+
+    func matches(chain: [ProcessNode], preResolvedRulePath: String?) -> Bool {
         guard decision == .allow, !chain.isEmpty else { return false }
         switch kind {
         case .executablePath:
             return chain.contains { node in
-                pathsEqual(node.executablePath, value) || pathsEqual(node.processTitle, value)
+                pathsEqual(node.executablePath, value, resolvedRHS: preResolvedRulePath)
+                    || pathsEqual(node.processTitle, value, resolvedRHS: preResolvedRulePath)
             }
         case .processTitle:
             return chain.contains { $0.processTitle == value }
@@ -61,12 +66,15 @@ public struct AllowRule: Codable, Equatable, Hashable {
     }
 }
 
-private func pathsEqual(_ lhs: String, _ rhs: String) -> Bool {
+private func pathsEqual(_ lhs: String, _ rhs: String, resolvedRHS: String? = nil) -> Bool {
     guard !lhs.isEmpty, !rhs.isEmpty, rhs.hasPrefix("/") else { return false }
     if lhs == rhs { return true }
+    let canonicalRHS = resolvedRHS ?? URL(fileURLWithPath: rhs).resolvingSymlinksInPath().path
+    if lhs == canonicalRHS { return true }
+    // Only invoke realpath on lhs if it looks like an absolute path (avoids syscall on bare titles).
+    guard lhs.hasPrefix("/") else { return false }
     let resolvedLHS = URL(fileURLWithPath: lhs).resolvingSymlinksInPath().path
-    let resolvedRHS = URL(fileURLWithPath: rhs).resolvingSymlinksInPath().path
-    return resolvedLHS == resolvedRHS
+    return resolvedLHS == canonicalRHS
 }
 
 /// On-disk JSON layout of the policy file.
@@ -97,6 +105,8 @@ public final class PolicyStore {
     public let policyURL: URL
     private let lock = NSLock()
     private var storedRules: [AllowRule] = []
+    /// Cached canonical symlink-resolved paths for `executablePath` rules, keyed by rule.value.
+    private var resolvedPaths: [String: String] = [:]
 
     public init(policyURL: URL = PolicyStore.defaultPolicyURL()) {
         self.policyURL = policyURL
@@ -128,7 +138,10 @@ public final class PolicyStore {
         if FileManager.default.fileExists(atPath: policyURL.path) {
             data = try Data(contentsOf: policyURL)
         } else {
-            withLock { storedRules = [] }
+            withLock {
+                storedRules = []
+                resolvedPaths = [:]
+            }
             return
         }
         let decoder = JSONDecoder()
@@ -139,7 +152,11 @@ public final class PolicyStore {
         } catch {
             throw PolicyStoreError.invalidPolicy(path: policyURL.path, underlying: error)
         }
-        withLock { storedRules = file.rules }
+        let preResolved = Self.resolveRulePaths(file.rules)
+        withLock {
+            storedRules = file.rules
+            resolvedPaths = preResolved
+        }
     }
 
     /// Reloads from disk; returns the rules or throws `PolicyStoreError`.
@@ -171,6 +188,9 @@ public final class PolicyStore {
             updated.append(rule)
             try write(updated)
             storedRules = updated
+            if rule.kind == .executablePath, rule.value.hasPrefix("/") {
+                resolvedPaths[rule.value] = URL(fileURLWithPath: rule.value).resolvingSymlinksInPath().path
+            }
         }
     }
 
@@ -180,14 +200,25 @@ public final class PolicyStore {
             let updated = storedRules.filter { $0.key != rule.key }
             try write(updated)
             storedRules = updated
+            resolvedPaths = Self.resolveRulePaths(updated)
         }
     }
 
     /// First persisted rule matching the chain. An empty chain never matches.
     public func matchingRule(for chain: [ProcessNode]) -> AllowRule? {
         guard !chain.isEmpty else { return nil }
-        let persisted = withLock { storedRules }
-        return persisted.first(where: { $0.matches(chain: chain) })
+        let (persisted, pathCache) = withLock { (storedRules, resolvedPaths) }
+        return persisted.first(where: { rule in
+            rule.matches(chain: chain, preResolvedRulePath: pathCache[rule.value])
+        })
+    }
+
+    private static func resolveRulePaths(_ rules: [AllowRule]) -> [String: String] {
+        var cache: [String: String] = [:]
+        for rule in rules where rule.kind == .executablePath && rule.value.hasPrefix("/") {
+            cache[rule.value] = URL(fileURLWithPath: rule.value).resolvingSymlinksInPath().path
+        }
+        return cache
     }
 
     // MARK: - Private

@@ -143,7 +143,11 @@ public final class DecisionCoordinator {
                 log.log(
                     "event=press action=\(actionName) attempt=\(attempt) result=pressed generation=\(prompt.generation)"
                 )
-                switch waitForDismissal(expecting: prompt) {
+                // First attempt uses a shorter verify timeout so an occasionally-ignored initial
+                // AXPress (e.g. during Chrome's sheet animation) retries quickly rather than
+                // waiting a full second.
+                let attemptTimeout = attempt == 1 ? min(verifyTimeout, 0.45) : verifyTimeout
+                switch waitForDismissal(expecting: prompt, timeout: attemptTimeout) {
                 case .dismissed:
                     let elapsed = Int(Date().timeIntervalSince(started) * 1000)
                     log.log(
@@ -239,8 +243,11 @@ public final class DecisionCoordinator {
         return current == expected ? .matches : .different(current)
     }
 
-    private func waitForDismissal(expecting expected: PromptSnapshot) -> DismissalWait {
-        let deadline = Date().addingTimeInterval(verifyTimeout)
+    private func waitForDismissal(
+        expecting expected: PromptSnapshot,
+        timeout: TimeInterval? = nil
+    ) -> DismissalWait {
+        let deadline = Date().addingTimeInterval(timeout ?? verifyTimeout)
         while Date() < deadline {
             if let current = controller.currentPrompt() {
                 if current != expected { return .differentPrompt(current) }

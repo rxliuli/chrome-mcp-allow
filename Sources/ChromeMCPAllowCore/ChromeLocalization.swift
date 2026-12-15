@@ -41,8 +41,17 @@ public protocol PromptLocalizationProviding {
     /// installed locale packs are matched against the observed title so no brittle language-tag
     /// table is required to find the active Chrome locale.
     func localization(forObservedTitle title: String) -> PromptLocalization
+    /// Variant allowing callers to avoid scanning every installed locale pack for non-alert sheets
+    /// (such as Print or Save dialogs) whose title will never match the remote-debugging prompt.
+    func localization(forObservedTitle title: String, allowFullScan: Bool) -> PromptLocalization
     /// Locale currently selected (e.g. `zh_CN`), for diagnostics.
     var activeLocaleName: String? { get }
+}
+
+public extension PromptLocalizationProviding {
+    func localization(forObservedTitle title: String, allowFullScan: Bool) -> PromptLocalization {
+        localization(forObservedTitle: title)
+    }
 }
 
 /// Used when no Chrome locale packs are available (tests, missing installation).
@@ -72,7 +81,8 @@ public final class ChromeLocalizationCatalog: PromptLocalizationProviding {
     public static let shared = ChromeLocalizationCatalog()
 
     private let lock = NSLock()
-    private let resourcesRoots: [URL]
+    private let explicitResourcesRoot: URL?
+    private var resourcesRoots: [URL]
     private let languageTagsProvider: () -> [String]
 
     private var selectedRoot: URL?
@@ -84,6 +94,7 @@ public final class ChromeLocalizationCatalog: PromptLocalizationProviding {
     private var titleLocaleCache: [String: String] = [:]
     private var unmatchedTitles: Set<String> = []
     private var hasTriedPreferred = false
+    private var lastChromePID: pid_t = 0
 
     private struct MessageIDs {
         let title: [UInt16]
@@ -103,12 +114,40 @@ public final class ChromeLocalizationCatalog: PromptLocalizationProviding {
         resourcesRoot: URL? = nil,
         languageTagsProvider: @escaping () -> [String] = ChromeLocalizationCatalog.chromeLanguageTags
     ) {
+        self.explicitResourcesRoot = resourcesRoot
         if let resourcesRoot {
             self.resourcesRoots = [resourcesRoot]
         } else {
             self.resourcesRoots = ChromeLocalizationCatalog.discoverResourcesRoots()
         }
         self.languageTagsProvider = languageTagsProvider
+    }
+
+    /// Re-reads Chrome's preferred language and framework resource roots when Chrome restarts
+    /// (e.g. after a Chrome background update or per-app language change).
+    public func refreshIfNeeded(forChromePID pid: pid_t) {
+        guard pid > 0 else { return }
+        withLock {
+            guard lastChromePID != pid else { return }
+            let hadPrevious = lastChromePID != 0
+            lastChromePID = pid
+            guard hadPrevious else { return }
+            hasTriedPreferred = false
+            activeLocale = nil
+            unmatchedTitles.removeAll()
+            if explicitResourcesRoot == nil {
+                let updatedRoots = Self.discoverResourcesRoots()
+                if updatedRoots != resourcesRoots {
+                    resourcesRoots = updatedRoots
+                    selectedRoot = nil
+                    availableLocaleNames = []
+                    englishIDs = nil
+                    englishLoaded = false
+                    localeStringsCache.removeAll()
+                    titleLocaleCache.removeAll()
+                }
+            }
+        }
     }
 
     public var activeLocaleName: String? {
@@ -131,6 +170,10 @@ public final class ChromeLocalizationCatalog: PromptLocalizationProviding {
     }
 
     public func localization(forObservedTitle title: String) -> PromptLocalization {
+        localization(forObservedTitle: title, allowFullScan: true)
+    }
+
+    public func localization(forObservedTitle title: String, allowFullScan: Bool) -> PromptLocalization {
         withLock {
             guard loadEnglishIDsLocked() != nil else {
                 return EnglishPromptLocalization().localization(forObservedTitle: title)
@@ -166,7 +209,7 @@ public final class ChromeLocalizationCatalog: PromptLocalizationProviding {
                 activeLocale = cachedLocale
                 return PromptLocalization(strings: strings, titleMatched: true, source: "pak")
             }
-            if !unmatchedTitles.contains(trimmed) {
+            if allowFullScan, !trimmed.isEmpty, !unmatchedTitles.contains(trimmed) {
                 for name in availableLocaleNames {
                     guard let strings = loadedLocaleStringsLocked(name) else { continue }
                     if PromptLocator.titlesEqual(strings.title, trimmed) {
@@ -300,7 +343,9 @@ public final class ChromeLocalizationCatalog: PromptLocalizationProviding {
         ]
         for root in resourcesRoots {
             let enURL = root.appendingPathComponent("en.lproj/locale.pak")
-            guard let data = try? Data(contentsOf: enURL), let pack = try? DataPack(data: data) else {
+            guard let data = try? Data(contentsOf: enURL, options: .mappedIfSafe),
+                let pack = try? DataPack(data: data)
+            else {
                 continue
             }
             var matches: [String: [UInt16]] = [:]
@@ -343,7 +388,9 @@ public final class ChromeLocalizationCatalog: PromptLocalizationProviding {
             return nil
         }
         let pakURL = root.appendingPathComponent("\(name).lproj").appendingPathComponent("locale.pak")
-        guard let data = try? Data(contentsOf: pakURL), let pack = try? DataPack(data: data) else {
+        guard let data = try? Data(contentsOf: pakURL, options: .mappedIfSafe),
+            let pack = try? DataPack(data: data)
+        else {
             localeStringsCache[name] = LocalizedPromptStrings?.none
             return nil
         }

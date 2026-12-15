@@ -187,4 +187,21 @@ final class PolicyStoreTests: XCTestCase {
         XCTAssertTrue(good.rules.isEmpty)
         XCTAssertEqual(try PolicyStore(policyURL: policyURL).reload(), [])
     }
+
+    func testAppLogRotatesWhenExceedingMaxSizeAndRecoversAfterExternalDelete() throws {
+        let logURL = tempDir.appendingPathComponent("rotate.log")
+        let backupURL = URL(fileURLWithPath: logURL.path + ".1")
+        let log = AppLog(fileURL: logURL, maxFileSize: 120)
+
+        log.log("first-line-payload-0123456789-abcdefghijklmnopqrstuvwxyz")
+        log.log("second-line-payload-0123456789-abcdefghijklmnopqrstuvwxyz")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: backupURL.path), "oversized log should rotate to .1")
+        XCTAssertTrue(logContents(log).contains("second-line-payload"))
+        XCTAssertTrue((try String(contentsOf: backupURL, encoding: .utf8)).contains("first-line-payload"))
+
+        // External deletion: subsequent log call recreates the file cleanly.
+        try FileManager.default.removeItem(at: logURL)
+        log.log("after-delete")
+        XCTAssertTrue(logContents(log).contains("after-delete"))
+    }
 }
