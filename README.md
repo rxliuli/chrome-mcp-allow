@@ -68,6 +68,12 @@ Rules are stored in `~/Library/Application Support/ChromeMCPAllow/policy.json` (
 
 Deny and Allow Once never write to the policy file. Run the binary with `--identity <pid>` to inspect what rule the heuristic derives for any live process.
 
+## Security & Limitations
+
+- **Local-only, zero network access:** ChromeMCPAllow never phones home, does not modify Chrome files or flags, and is Apple-notarized (Developer ID) with source code auditable in this repository.
+- **Threat model:** Rules refine Chrome's single global confirmation into per-app ancestry checks; unknown connections are still blocked behind the confirmation panel. Because `processTitle` (`argv[0]`) can be rewritten by any process running as your macOS user, this tool assumes a trusted local user session — it only automates Chrome's local `127.0.0.1:9222` prompt and grants no additional privileges.
+- **Platform & scope:** macOS 13+ only (uses Accessibility API and Darwin `libproc`). Prompt matching is structure-first with runtime `locale.pak` parsing so it avoids hardcoded UI strings, though future Chrome UI changes may still require updates.
+
 ## Build & Test
 
 Requires macOS 13+ and Xcode 27+.
