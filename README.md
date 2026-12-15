@@ -85,4 +85,4 @@ xcodebuild -project ChromeMCPAllow.xcodeproj -scheme ChromeMCPAllow -configurati
 
 ## License
 
-[MIT](LICENSE)
+[GPL-3.0](LICENSE)
