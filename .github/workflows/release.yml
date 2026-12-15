@@ -1,0 +1,164 @@
+name: Release
+
+# The single source of truth for the version is MARKETING_VERSION in project.yml
+# (Resources/Info.plist uses $(MARKETING_VERSION) / $(CURRENT_PROJECT_VERSION)).
+# Bump MARKETING_VERSION and push to main to build, notarize, publish a GitHub Release,
+# and update the Homebrew cask in rxliuli/homebrew-tap.
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'project.yml'
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: 'Actually create GitHub Release and update Homebrew cask (unchecked = rehearsal only)'
+        type: boolean
+        default: false
+      build-number:
+        description: 'Override CFBundleVersion (empty = derive x*10000 + y*100 + z from version)'
+        type: string
+        default: ''
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  version:
+    name: Resolve version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.read.outputs.version }}
+      build_number: ${{ steps.read.outputs.build_number }}
+      run: ${{ steps.read.outputs.run }}
+      publish: ${{ steps.read.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 2
+
+      - id: check
+        uses: rxliuli/version-check@v1
+        with:
+          file: project.yml
+
+      - id: read
+        name: Resolve build number and publish mode
+        run: |
+          VERSION="${{ steps.check.outputs.version }}"
+          if [[ -z "$VERSION" ]]; then
+            echo "::error::Could not read MARKETING_VERSION from project.yml"
+            exit 1
+          fi
+
+          RUN=false
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" || "${{ steps.check.outputs.changed }}" == "true" ]]; then
+            RUN=true
+          fi
+
+          PUBLISH=false
+          if [[ "$RUN" == "true" ]] && { [[ "${{ github.event_name }}" == "push" ]] || [[ "${{ inputs.publish }}" == "true" ]]; }; then
+            PUBLISH=true
+          fi
+
+          BUILD_NUMBER="${{ inputs.build-number }}"
+          if [[ -z "$BUILD_NUMBER" ]]; then
+            IFS='.' read -r MAJOR MINOR PATCH <<< "${VERSION}"
+            BUILD_NUMBER=$((MAJOR * 10000 + MINOR * 100 + PATCH))
+          fi
+          if ! [[ "$BUILD_NUMBER" =~ ^[0-9]+$ ]]; then
+            echo "::error::Derived build number '${BUILD_NUMBER}' is invalid (expected x.y.z version, got '${VERSION}')"
+            exit 1
+          fi
+
+          {
+            echo "version=${VERSION}"
+            echo "build_number=${BUILD_NUMBER}"
+            echo "run=${RUN}"
+            echo "publish=${PUBLISH}"
+          } >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}  build=${BUILD_NUMBER}  run=${RUN}  publish=${PUBLISH}"
+
+  macos-dmg:
+    name: macOS → notarized DMG
+    needs: version
+    if: needs.version.outputs.run == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 45
+    environment: release-macOS
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Run unit tests
+        run: swift test
+
+      - name: Generate Xcode project
+        run: |
+          brew install xcodegen
+          xcodegen generate
+
+      # archive -> Developer ID sign -> DMG -> notarize -> staple -> Gatekeeper check.
+      - uses: rxliuli/apple-release/dmg@v1
+        id: dmg
+        with:
+          project: ChromeMCPAllow.xcodeproj
+          scheme: ChromeMCPAllow
+          version: ${{ needs.version.outputs.version }}
+          build-number: ${{ needs.version.outputs.build_number }}
+          certificate-base64: ${{ secrets.APPLE_CERTIFICATE_DEVELOPERID_BASE64 }}
+          certificate-password: ${{ secrets.APPLE_CERTIFICATE_DEVELOPERID_PASSWORD }}
+          api-key: ${{ secrets.APPLE_API_KEY }}
+          api-key-id: ${{ secrets.APPLE_API_KEY_ID }}
+          api-issuer: ${{ secrets.APPLE_API_ISSUER }}
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: macos-dmg
+          path: ${{ steps.dmg.outputs.dmg-path }}
+          if-no-files-found: error
+
+  release:
+    name: GitHub Release + Homebrew cask
+    needs: [version, macos-dmg]
+    if: >-
+      always()
+      && needs.version.outputs.publish == 'true'
+      && needs.macos-dmg.result == 'success'
+    runs-on: ubuntu-latest
+    environment: release-macOS
+    env:
+      TAP_TOKEN: ${{ secrets.TAP_GITHUB_TOKEN }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: macos-dmg
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          TAG="v${VERSION}"
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            echo "${TAG} already exists, replacing attachment"
+            gh release upload "$TAG" ChromeMCPAllow-macos.dmg --clobber --repo "${{ github.repository }}"
+          else
+            gh release create "$TAG" \
+              --title "Release ${TAG}" \
+              --generate-notes \
+              --repo "${{ github.repository }}" \
+              ChromeMCPAllow-macos.dmg
+          fi
+
+      - name: Update Homebrew tap
+        if: env.TAP_TOKEN != ''
+        uses: rxliuli/apple-release/tap-update@v1
+        with:
+          cask: chrome-mcp-allow
+          version: ${{ needs.version.outputs.version }}
+          artifact: ChromeMCPAllow-macos.dmg
+          token: ${{ env.TAP_TOKEN }}

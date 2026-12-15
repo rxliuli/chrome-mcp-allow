@@ -498,11 +498,19 @@ main() {
     rm -rf "${ART_DIR:?}"/*
     mkdir -p "$ART_DIR"
 
-    # 0. Build app bundle + AX helper
-    echo "-- Building app bundle..."
-    if ! "${ROOT_DIR}/scripts/build-app.sh" >"${ART_DIR}/build-app.log" 2>&1; then
+    # 0. Build app bundle (via XcodeGen + xcodebuild) + AX helper
+    echo "-- Generating Xcode project and building app bundle..."
+    if ! (
+        xcodegen generate &&
+            xcodebuild -project ChromeMCPAllow.xcodeproj \
+                -scheme ChromeMCPAllow \
+                -configuration Release \
+                -derivedDataPath "${ROOT_DIR}/build/DerivedData" \
+                CONFIGURATION_BUILD_DIR="${ROOT_DIR}/build" \
+                build
+    ) >"${ART_DIR}/build-app.log" 2>&1; then
         cat "${ART_DIR}/build-app.log"
-        echo "FAIL: scripts/build-app.sh failed"
+        echo "FAIL: xcodebuild failed"
         exit 1
     fi
     echo "-- Compiling AX helper..."

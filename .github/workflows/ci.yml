@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    name: Unit tests
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: swift test
+        run: |
+          swift --version
+          swift test
+
+  build-app:
+    name: Build macOS app (unsigned)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Generate Xcode project
+        run: |
+          brew install xcodegen
+          xcodegen generate
+      - name: Build Universal macOS app
+        run: |
+          xcodebuild -project ChromeMCPAllow.xcodeproj \
+            -scheme ChromeMCPAllow \
+            -configuration Release \
+            -destination 'generic/platform=macOS' \
+            CODE_SIGNING_ALLOWED=NO \
+            build
