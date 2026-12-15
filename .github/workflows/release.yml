@@ -1,14 +1,14 @@
 name: Release
 
-# The single source of truth for the version is MARKETING_VERSION in project.yml
-# (Resources/Info.plist uses $(MARKETING_VERSION) / $(CURRENT_PROJECT_VERSION)).
-# Bump MARKETING_VERSION and push to main to build, notarize, publish a GitHub Release,
-# and update the Homebrew cask in rxliuli/homebrew-tap.
+# The single source of truth for the version is MARKETING_VERSION in
+# ChromeMCPAllow.xcodeproj/project.xcproj (Resources/Info.plist uses $(MARKETING_VERSION) /
+# $(CURRENT_PROJECT_VERSION)). Bump MARKETING_VERSION and push to main to build, notarize,
+# publish a GitHub Release, and update the Homebrew cask in rxliuli/homebrew-tap.
 on:
   push:
     branches: [main]
     paths:
-      - 'project.yml'
+      - 'ChromeMCPAllow.xcodeproj/project.xcproj'
   workflow_dispatch:
     inputs:
       publish:
@@ -44,14 +44,14 @@ jobs:
       - id: check
         uses: rxliuli/version-check@v1
         with:
-          file: project.yml
+          file: ChromeMCPAllow.xcodeproj/project.xcproj
 
       - id: read
         name: Resolve build number and publish mode
         run: |
           VERSION="${{ steps.check.outputs.version }}"
           if [[ -z "$VERSION" ]]; then
-            echo "::error::Could not read MARKETING_VERSION from project.yml"
+            echo "::error::Could not read MARKETING_VERSION from ChromeMCPAllow.xcodeproj/project.xcproj"
             exit 1
           fi
 
@@ -87,19 +87,23 @@ jobs:
     name: macOS → notarized DMG
     needs: version
     if: needs.version.outputs.run == 'true'
-    runs-on: macos-latest
+    # ChromeMCPAllow.xcodeproj uses Xcode's JSON project format (project.xcproj, Xcode 27+).
+    # Switch back to macos-latest once it ships Xcode 27+.
+    runs-on: xcode-27
     timeout-minutes: 45
     environment: release-macOS
     steps:
       - uses: actions/checkout@v6
 
+      - name: Select Xcode 27.2
+        run: |
+          if [ -d /Applications/Xcode_27.2.app ]; then
+            sudo xcode-select -s /Applications/Xcode_27.2.app/Contents/Developer
+          fi
+          xcodebuild -version
+
       - name: Run unit tests
         run: swift test
-
-      - name: Generate Xcode project
-        run: |
-          brew install xcodegen
-          xcodegen generate
 
       # archive -> Developer ID sign -> DMG -> notarize -> staple -> Gatekeeper check.
       - uses: rxliuli/apple-release/dmg@v1

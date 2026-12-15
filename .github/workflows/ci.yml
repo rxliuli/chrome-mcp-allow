@@ -26,13 +26,17 @@ jobs:
 
   build-app:
     name: Build macOS app (unsigned)
-    runs-on: macos-latest
+    # ChromeMCPAllow.xcodeproj uses Xcode's JSON project format (project.xcproj, Xcode 27+).
+    # Switch back to macos-latest once it ships Xcode 27+.
+    runs-on: xcode-27
     steps:
       - uses: actions/checkout@v6
-      - name: Generate Xcode project
+      - name: Select Xcode 27.2
         run: |
-          brew install xcodegen
-          xcodegen generate
+          if [ -d /Applications/Xcode_27.2.app ]; then
+            sudo xcode-select -s /Applications/Xcode_27.2.app/Contents/Developer
+          fi
+          xcodebuild -version
       - name: Build Universal macOS app
         run: |
           xcodebuild -project ChromeMCPAllow.xcodeproj \
