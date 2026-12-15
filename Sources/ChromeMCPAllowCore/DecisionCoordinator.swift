@@ -143,11 +143,7 @@ public final class DecisionCoordinator {
                 log.log(
                     "event=press action=\(actionName) attempt=\(attempt) result=pressed generation=\(prompt.generation)"
                 )
-                // First attempt uses a shorter verify timeout so an occasionally-ignored initial
-                // AXPress (e.g. during Chrome's sheet animation) retries quickly rather than
-                // waiting a full second.
-                let attemptTimeout = attempt == 1 ? min(verifyTimeout, 0.45) : verifyTimeout
-                switch waitForDismissal(expecting: prompt, timeout: attemptTimeout) {
+                switch waitForDismissal(expecting: prompt) {
                 case .dismissed:
                     let elapsed = Int(Date().timeIntervalSince(started) * 1000)
                     log.log(
