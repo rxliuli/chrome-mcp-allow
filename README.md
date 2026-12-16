@@ -1,6 +1,6 @@
 # ChromeMCPAllow
 
-A lightweight macOS menu bar utility that automatically approves Google Chrome's **"Allow remote debugging?"** prompt based on which app initiated the connection to `127.0.0.1:9222`.
+A lightweight macOS menu bar utility that automatically approves Google Chrome's **"Allow remote debugging?"** prompt across Chrome channels (Stable, Beta, Dev, Canary) based on which app initiated the connection to Chrome's local remote debugging port.
 
 <p>
   <picture>
@@ -29,14 +29,14 @@ Grab the latest notarized DMG from [Releases](https://github.com/rxliuli/chrome-
 ### Requirements
 
 - macOS 13 (Ventura) or later
-- Google Chrome with remote debugging enabled on `127.0.0.1:9222`
+- Google Chrome (Stable, Beta, Dev, or Canary) with remote debugging enabled (`chrome://inspect/#remote-debugging` or `--remote-debugging-port`)
 - Accessibility permission (**System Settings → Privacy & Security → Accessibility**)
 
 ## Features
 
 - **Menu bar only** — native Swift + AppKit (`LSUIElement`), no Dock icon, minimal idle footprint
 - **Per-app policy by process ancestry** — walks the connecting socket's parent chain (`sysctl` / `proc_pidpath`) and skips generic shells, runtimes, interpreters, and terminals so rules target the real initiating app
-- **Low-overhead detection** — native Darwin `libproc` socket inspection (no `lsof` polling) paired with `AXObserver` (`kAXSheetCreatedNotification`), suspending timers completely when paused or Chrome is closed
+- **Low-overhead detection** — native Darwin `libproc` socket inspection (no `lsof` polling) with automatic `DevToolsActivePort` & dynamic port discovery across Chrome channels, paired with multi-PID `AXObserver` (`kAXSheetCreatedNotification`), suspending timers completely when paused or Chrome is closed
 - **Multilingual Chrome UI** — reads Chrome's installed `locale.pak` directly (verified across `en`, `zh_CN`, `ja`, `de`, `fr`, `ar`) with structural fallback
 - **Non-blocking confirmation panel** — previews the exact rule **Always Allow** will save and displays the full ancestor chain with one-click copy
 - **Menu bar controls** — allow-rule management, recent activity log, auto-reloading `policy.json`, decision log (`~/Library/Logs/ChromeMCPAllow.log` with rotation), Launch at Login, and pause/resume
@@ -71,7 +71,7 @@ Deny and Allow Once never write to the policy file. Run the binary with `--ident
 ## Security & Limitations
 
 - **Local-only, zero network access:** ChromeMCPAllow never phones home, does not modify Chrome files or flags, and is Apple-notarized (Developer ID) with source code auditable in this repository.
-- **Threat model:** Rules refine Chrome's single global confirmation into per-app ancestry checks; unknown connections are still blocked behind the confirmation panel. Because `processTitle` (`argv[0]`) can be rewritten by any process running as your macOS user, this tool assumes a trusted local user session — it only automates Chrome's local `127.0.0.1:9222` prompt and grants no additional privileges.
+- **Threat model:** Rules refine Chrome's single global confirmation into per-app ancestry checks shared across Chrome channels; unknown connections are still blocked behind the confirmation panel. Because `processTitle` (`argv[0]`) can be rewritten by any process running as your macOS user, this tool assumes a trusted local user session — it only automates Chrome's local loopback remote-debugging prompt and grants no additional privileges.
 - **Platform & scope:** macOS 13+ only (uses Accessibility API and Darwin `libproc`). Prompt matching is structure-first with runtime `locale.pak` parsing so it avoids hardcoded UI strings, though future Chrome UI changes may still require updates.
 
 ## Build & Test

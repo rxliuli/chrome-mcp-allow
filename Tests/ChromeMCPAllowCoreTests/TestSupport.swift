@@ -90,6 +90,9 @@ final class FakePromptController: ChromePromptControlling {
     }
 
     func showPrompt(
+        chromePID: pid_t = 43010,
+        chromeBundleIdentifier: String = ChromeChannel.stable.bundleIdentifier,
+        chromeDisplayName: String? = nil,
         title: String = "Allow remote debugging?",
         hasAllow: Bool = true,
         hasCancel: Bool = true,
@@ -97,7 +100,9 @@ final class FakePromptController: ChromePromptControlling {
     ) {
         generation &+= 1
         prompt = PromptSnapshot(
-            chromePID: 43010,
+            chromePID: chromePID,
+            chromeBundleIdentifier: chromeBundleIdentifier,
+            chromeDisplayName: chromeDisplayName,
             title: title,
             hasAllowButton: hasAllow,
             hasCancelButton: hasCancel,

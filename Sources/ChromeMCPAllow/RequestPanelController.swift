@@ -130,10 +130,7 @@ final class RequestPanelController: NSObject, NSWindowDelegate {
         titleLabel.font = .systemFont(ofSize: 15, weight: .bold)
         titleLabel.textColor = .labelColor
 
-        let subtitleLabel = NSTextField(
-            wrappingLabelWithString:
-                "A local process connected to Google Chrome remote debugging (127.0.0.1:9222). Allow only if you recognize the initiating app."
-        )
+        let subtitleLabel = NSTextField(wrappingLabelWithString: Self.subtitle(for: request))
         subtitleLabel.font = .systemFont(ofSize: 12)
         subtitleLabel.textColor = .secondaryLabelColor
 
@@ -328,16 +325,25 @@ final class RequestPanelController: NSObject, NSWindowDelegate {
     // MARK: - Formatting helpers
 
     private static func headline(for request: UnknownRequest) -> String {
+        let browserName = request.prompt.chromeDisplayName
         let unknown = request.requesters.filter { $0.matchedRule == nil }
         let targets = unknown.isEmpty ? request.requesters : unknown
         if targets.count == 1, let first = targets.first {
             if let initiator = first.identity.initiatorValue {
                 let shortName = initiator.hasPrefix("/") ? (initiator as NSString).lastPathComponent : initiator
-                return "Allow “\(shortName)” to debug Google Chrome?"
+                return "Allow “\(shortName)” to debug \(browserName)?"
             }
-            return "Allow unknown process (PID \(first.pid)) to debug Google Chrome?"
+            return "Allow unknown process (PID \(first.pid)) to debug \(browserName)?"
         }
-        return "Allow \(targets.count) processes to debug Google Chrome?"
+        return "Allow \(targets.count) processes to debug \(browserName)?"
+    }
+
+    private static func subtitle(for request: UnknownRequest) -> String {
+        let browserName = request.prompt.chromeDisplayName
+        if let port = request.debugPort {
+            return "A local process connected to \(browserName) remote debugging (127.0.0.1:\(port)). Allow only if you recognize the initiating app."
+        }
+        return "A local process connected to \(browserName) remote debugging. Allow only if you recognize the initiating app."
     }
 
     private static func summaryLines(for request: UnknownRequest) -> (initiator: String, rulePreview: String) {
@@ -472,8 +478,15 @@ final class RequestPanelController: NSObject, NSWindowDelegate {
 
     private static func plainTextDetails(for request: UnknownRequest) -> String {
         let (initiator, rulePreview) = summaryLines(for: request)
+        let targetLine: String
+        if let port = request.debugPort {
+            targetLine = "\(request.prompt.chromeDisplayName) (127.0.0.1:\(port))"
+        } else {
+            targetLine = request.prompt.chromeDisplayName
+        }
         return """
         \(headline(for: request))
+        Browser: \(targetLine)
         Initiator: \(initiator)
         Always Allow saves: \(rulePreview)
 

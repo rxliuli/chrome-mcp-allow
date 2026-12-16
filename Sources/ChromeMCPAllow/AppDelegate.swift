@@ -16,6 +16,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private var status: ChromeWatcher.Status = .stopped
     private var chromeHealth: ChromeHealth = .chromeNotRunning
+    private var activeDebugTargets: [DebugTarget] = []
     private var policyLoadError: String?
     private var paused = false
     private var lastTrusted = false
@@ -68,7 +69,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             "event=app_started pid=\(getpid()) policy=\(policyStore.policyURL.path) log=\(log.fileURL.path)")
 
         let controller = ChromeAccessibilityController()
-        let connections = LibprocConnectionLister(port: 9222)
+        let connections = LibprocConnectionLister()
         watcher = ChromeWatcher(
             controller: controller,
             connections: connections,
@@ -87,6 +88,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         watcher.onChromeHealthChange = { [weak self] newHealth in
             self?.chromeHealth = newHealth
+            self?.updateStatusItem()
+        }
+        watcher.onActiveTargetsChange = { [weak self] newTargets in
+            self?.activeDebugTargets = newTargets
             self?.updateStatusItem()
         }
         watcher.onActivity = { [weak self] activity in
@@ -138,9 +143,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             queue: .main
         ) { [weak self] note in
             guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
-                app.bundleIdentifier == ChromeAccessibilityController.chromeBundleIdentifier
+                ChromeChannel.isSupported(bundleIdentifier: app.bundleIdentifier)
             else { return }
             self?.syncChromeRunningState()
+            self?.watcher?.nudge()
         }
         let termToken = nc.addObserver(
             forName: NSWorkspace.didTerminateApplicationNotification,
@@ -148,9 +154,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             queue: .main
         ) { [weak self] note in
             guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
-                app.bundleIdentifier == ChromeAccessibilityController.chromeBundleIdentifier
+                ChromeChannel.isSupported(bundleIdentifier: app.bundleIdentifier)
             else { return }
             self?.syncChromeRunningState()
+            self?.watcher?.nudge()
         }
         workspaceObservers = [launchToken, termToken]
     }
@@ -159,8 +166,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let runningChrome = ChromeAccessibilityController.runningChromeApplications()
         let isRunning = !runningChrome.isEmpty
         watcher?.setChromeRunning(isRunning)
-        if lastTrusted, let pid = runningChrome.first?.processIdentifier {
-            sheetObserver?.attach(to: pid)
+        if lastTrusted {
+            sheetObserver?.sync(pids: runningChrome.map(\.processIdentifier))
         } else {
             sheetObserver?.detach()
         }
@@ -260,7 +267,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let image = NSImage(systemSymbolName: symbolName, accessibilityDescription: "ChromeMCPAllow")
         image?.isTemplate = true
         statusItem?.button?.image = image
-        statusItem?.button?.toolTip = "ChromeMCPAllow — \(statusTitle())"
+        statusItem?.button?.toolTip = "ChromeMCPAllow — \(statusTooltip())"
     }
 
     private func statusTitle() -> String {
@@ -276,11 +283,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             case .chromeNotRunning:
                 return "Waiting for Google Chrome"
             case .debugPortInactive:
-                return "Chrome debugging port (9222) inactive"
+                return "Chrome remote debugging inactive"
             case .watching:
-                return "Watching Chrome (127.0.0.1:9222)"
+                if activeDebugTargets.count == 1, let target = activeDebugTargets.first {
+                    return "Watching \(target.displayName) (127.0.0.1:\(target.port))"
+                }
+                if activeDebugTargets.count > 1 {
+                    return "Watching \(activeDebugTargets.count) Chrome instances"
+                }
+                return "Watching Chrome"
             }
         }
+    }
+
+    private func statusTooltip() -> String {
+        if status == .watching, chromeHealth == .watching, activeDebugTargets.count > 1 {
+            let summary = activeDebugTargets
+                .map { "\($0.displayName) (:\($0.port))" }
+                .joined(separator: ", ")
+            return "Watching \(summary)"
+        }
+        return statusTitle()
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
@@ -289,6 +312,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let statusLine = NSMenuItem(title: "Status: \(statusTitle())", action: nil, keyEquivalent: "")
         statusLine.isEnabled = false
         menu.addItem(statusLine)
+
+        if status == .watching, chromeHealth == .watching, activeDebugTargets.count > 1 {
+            for target in activeDebugTargets {
+                let targetItem = NSMenuItem(
+                    title: "  \(target.displayName) — 127.0.0.1:\(target.port)",
+                    action: nil,
+                    keyEquivalent: ""
+                )
+                targetItem.isEnabled = false
+                menu.addItem(targetItem)
+            }
+        }
 
         if let errorText = policyLoadError {
             let warn = NSMenuItem(

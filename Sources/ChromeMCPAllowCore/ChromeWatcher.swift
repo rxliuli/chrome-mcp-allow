@@ -39,14 +39,17 @@ public final class ChromeWatcher {
         case watching
     }
 
-    public let port: Int
+    public let port: Int?
     public let pollInterval: TimeInterval
     public private(set) var status: Status = .stopped
     public private(set) var chromeHealth: ChromeHealth = .chromeNotRunning
+    public private(set) var activeDebugTargets: [DebugTarget] = []
     /// Invoked on the main queue whenever the watcher status changes.
     public var onStatusChange: ((Status) -> Void)?
     /// Invoked on the main queue whenever Chrome's running/port-listening health changes.
     public var onChromeHealthChange: ((ChromeHealth) -> Void)?
+    /// Invoked on the main queue whenever the active Chrome debugging endpoints change.
+    public var onActiveTargetsChange: (([DebugTarget]) -> Void)?
     /// Invoked on the main queue whenever a prompt decision is applied.
     public var onActivity: ((WatcherActivity) -> Void)?
 
@@ -95,7 +98,7 @@ public final class ChromeWatcher {
         chainProvider: ProcessChainProviding = SystemProcessChainProvider(),
         policy: PolicyStore,
         log: AppLog,
-        port: Int = 9222,
+        port: Int? = nil,
         pollInterval: TimeInterval = 0.3,
         verifyTimeout: TimeInterval = 1.0,
         askUser: @escaping (UnknownRequest, @escaping (Decision?) -> Void) -> Void,
@@ -163,7 +166,8 @@ public final class ChromeWatcher {
         scheduleTimerEnabled = scheduleTimer
         chromeLikelyRunning = controller.isChromeRunning()
         needsBaselineReset = true
-        log.log("event=watcher_started interval_ms=\(Int(pollInterval * 1000)) port=\(port) policy=\(policy.policyURL.path)")
+        let portDesc = port.map(String.init) ?? "auto"
+        log.log("event=watcher_started interval_ms=\(Int(pollInterval * 1000)) port=\(portDesc) policy=\(policy.policyURL.path)")
         if !chromeLikelyRunning {
             updateChromeHealth(.chromeNotRunning)
         }
@@ -216,6 +220,7 @@ public final class ChromeWatcher {
         if !isRunning {
             dismissPendingAlert()
             session = .idle
+            updateActiveTargets([])
             updateChromeHealth(.chromeNotRunning)
         }
         syncTimerOnQueue()
@@ -279,6 +284,7 @@ public final class ChromeWatcher {
             needsBaselineReset = true
             dismissPendingAlert()
             session = .idle
+            updateActiveTargets([])
             updateChromeHealth(.chromeNotRunning)
             return
         }
@@ -288,6 +294,7 @@ public final class ChromeWatcher {
         let prompt = controller.currentPrompt()
         logSheetDiagnostics(prompt: prompt)
         let snapshot = connections.establishedClients()
+        updateActiveTargets(connections.activeDebugTargets())
 
         if let listening = connections.isDebugPortListening() {
             updateChromeHealth(listening ? .watching : .debugPortInactive)
@@ -304,13 +311,17 @@ public final class ChromeWatcher {
             return
         }
 
-        let newConnections = tracker.observe(snapshot, promptVisible: prompt != nil, now: now)
+        let newConnections = tracker.observe(
+            snapshot,
+            promptVisible: prompt != nil,
+            promptServerPID: prompt?.chromePID,
+            now: now)
 
         switch session {
         case .idle:
             guard let prompt else { return }
             log.log(
-                "event=prompt_detected chrome_pid=\(prompt.chromePID) title=\"\(prompt.title)\" generation=\(prompt.generation) match=\(prompt.matchKind.rawValue) locale=\(prompt.locale) allow_title=\"\(prompt.allowButtonTitle ?? "")\" cancel_title=\"\(prompt.cancelButtonTitle ?? "")\" has_allow=\(prompt.hasAllowButton) has_cancel=\(prompt.hasCancelButton)"
+                "event=prompt_detected chrome_pid=\(prompt.chromePID) bundle_id=\(prompt.chromeBundleIdentifier) title=\"\(prompt.title)\" generation=\(prompt.generation) match=\(prompt.matchKind.rawValue) locale=\(prompt.locale) allow_title=\"\(prompt.allowButtonTitle ?? "")\" cancel_title=\"\(prompt.cancelButtonTitle ?? "")\" has_allow=\(prompt.hasAllowButton) has_cancel=\(prompt.hasCancelButton)"
             )
             beginAttribution(prompt: prompt, newConnections: newConnections, snapshot: snapshot)
         case .ignored(let ignoredPrompt):
@@ -361,8 +372,9 @@ public final class ChromeWatcher {
             session = .ignored(prompt)
             return
         }
+        let ports = Set(newConnections.map(\.remotePort)).sorted().map(String.init).joined(separator: ",")
         log.log(
-            "event=new_clients pids=\(newPIDs.map(String.init).joined(separator: ",")) connections=\(newConnections.count) generation=\(prompt.generation)"
+            "event=new_clients pids=\(newPIDs.map(String.init).joined(separator: ",")) connections=\(newConnections.count) ports=\(ports) generation=\(prompt.generation)"
         )
         // These connections belong to this prompt, so they are promoted to the baseline when
         // it closes (also covers prompt replacement and late attribution).
@@ -378,14 +390,18 @@ public final class ChromeWatcher {
         for requester in requesters {
             logRequester(requester)
         }
+        let debugPort =
+            newConnections.first?.remotePort
+            ?? activeDebugTargets.first(where: { $0.chromePID == prompt.chromePID })?.port
+            ?? port
         if requesters.allSatisfy({ $0.matchedRule != nil }) {
             let result = coordinator.autoAllow(requesters: requesters, prompt: prompt)
             if result == .dismissed || result == .dismissedWithFallback {
-                emitActivity(kind: .autoAllowed, requesters: requesters)
+                emitActivity(kind: .autoAllowed, requesters: requesters, prompt: prompt, debugPort: debugPort)
             }
             session = .acted(prompt)
         } else {
-            let request = UnknownRequest(prompt: prompt, requesters: requesters)
+            let request = UnknownRequest(prompt: prompt, requesters: requesters, debugPort: debugPort)
             session = .awaitingDecision(request)
             let unknownPIDs = requesters.filter { $0.matchedRule == nil }.map { String($0.pid) }
             log.log("event=alert_requested unknown_pids=\(unknownPIDs.joined(separator: ",")) generation=\(prompt.generation)")
@@ -419,14 +435,23 @@ public final class ChromeWatcher {
             case .alwaysAllow: kind = .alwaysAllowed
             case .deny: kind = .denied
             }
-            emitActivity(kind: kind, requesters: request.requesters)
+            emitActivity(
+                kind: kind,
+                requesters: request.requesters,
+                prompt: request.prompt,
+                debugPort: request.debugPort)
         }
         session = .acted(request.prompt)
     }
 
     // MARK: - Helpers
 
-    private func emitActivity(kind: WatcherActivity.Kind, requesters: [RequesterChain]) {
+    private func emitActivity(
+        kind: WatcherActivity.Kind,
+        requesters: [RequesterChain],
+        prompt: PromptSnapshot,
+        debugPort: Int?
+    ) {
         guard let callback = onActivity else { return }
         let labels = requesters.map { requester -> String in
             if let rule = requester.matchedRule { return rule.title }
@@ -436,7 +461,11 @@ public final class ChromeWatcher {
             return requester.identity.displayNames.first ?? "pid \(requester.pid)"
         }
         let summary = labels.joined(separator: ", ")
-        let detail = requesters.first?.identity.initiatorValue ?? requesters.first?.identity.displayNames.joined(separator: " → ")
+        let targetDesc = debugPort.map { "\(prompt.chromeDisplayName) (:\($0))" } ?? prompt.chromeDisplayName
+        let sourceDetail =
+            requesters.first?.identity.initiatorValue
+            ?? requesters.first?.identity.displayNames.joined(separator: " → ")
+        let detail = sourceDetail.map { "\(targetDesc) · \($0)" } ?? targetDesc
         let activity = WatcherActivity(kind: kind, summary: summary, detail: detail)
         deliverToMain { callback(activity) }
     }
@@ -517,5 +546,12 @@ public final class ChromeWatcher {
         chromeHealth = newHealth
         let callback = onChromeHealthChange
         deliverToMain { callback?(newHealth) }
+    }
+
+    private func updateActiveTargets(_ newTargets: [DebugTarget]) {
+        guard newTargets != activeDebugTargets else { return }
+        activeDebugTargets = newTargets
+        let callback = onActiveTargetsChange
+        deliverToMain { callback?(newTargets) }
     }
 }

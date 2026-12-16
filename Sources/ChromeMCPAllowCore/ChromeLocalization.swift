@@ -81,6 +81,8 @@ public final class ChromeLocalizationCatalog: PromptLocalizationProviding {
     public static let shared = ChromeLocalizationCatalog()
 
     private let lock = NSLock()
+    private let bundleIdentifier: String?
+    private let preferredBundleURL: URL?
     private let explicitResourcesRoot: URL?
     private var resourcesRoots: [URL]
     private let languageTagsProvider: () -> [String]
@@ -111,21 +113,34 @@ public final class ChromeLocalizationCatalog: PromptLocalizationProviding {
     }
 
     public init(
+        bundleIdentifier: String? = nil,
+        bundleURL: URL? = nil,
         resourcesRoot: URL? = nil,
-        languageTagsProvider: @escaping () -> [String] = ChromeLocalizationCatalog.chromeLanguageTags
+        languageTagsProvider: (() -> [String])? = nil
     ) {
+        self.bundleIdentifier = bundleIdentifier
+        self.preferredBundleURL = bundleURL
         self.explicitResourcesRoot = resourcesRoot
         if let resourcesRoot {
             self.resourcesRoots = [resourcesRoot]
         } else {
-            self.resourcesRoots = ChromeLocalizationCatalog.discoverResourcesRoots()
+            self.resourcesRoots = ChromeLocalizationCatalog.discoverResourcesRoots(
+                forBundleIdentifier: bundleIdentifier,
+                bundleURL: bundleURL)
         }
-        self.languageTagsProvider = languageTagsProvider
+        if let languageTagsProvider {
+            self.languageTagsProvider = languageTagsProvider
+        } else {
+            let targetBundleID = bundleIdentifier ?? ChromeChannel.stable.bundleIdentifier
+            self.languageTagsProvider = {
+                ChromeLocalizationCatalog.chromeLanguageTags(forBundleIdentifier: targetBundleID)
+            }
+        }
     }
 
     /// Re-reads Chrome's preferred language and framework resource roots when Chrome restarts
     /// (e.g. after a Chrome background update or per-app language change).
-    public func refreshIfNeeded(forChromePID pid: pid_t) {
+    public func refreshIfNeeded(forChromePID pid: pid_t, bundleURL: URL? = nil) {
         guard pid > 0 else { return }
         withLock {
             guard lastChromePID != pid else { return }
@@ -136,7 +151,9 @@ public final class ChromeLocalizationCatalog: PromptLocalizationProviding {
             activeLocale = nil
             unmatchedTitles.removeAll()
             if explicitResourcesRoot == nil {
-                let updatedRoots = Self.discoverResourcesRoots()
+                let updatedRoots = Self.discoverResourcesRoots(
+                    forBundleIdentifier: bundleIdentifier,
+                    bundleURL: bundleURL ?? preferredBundleURL)
                 if updatedRoots != resourcesRoots {
                     resourcesRoots = updatedRoots
                     selectedRoot = nil
@@ -237,17 +254,20 @@ public final class ChromeLocalizationCatalog: PromptLocalizationProviding {
     // MARK: - Locale tag mapping
 
     /// Reads Chrome's per-app language list (set via System Settings → Language & Region →
-    /// Applications → Google Chrome), which macOS stores in the app's defaults domain.
-    public static func chromeLanguageTags() -> [String] {
+    /// Applications → Google Chrome / Beta / Dev / Canary), which macOS stores in the app's
+    /// defaults domain.
+    public static func chromeLanguageTags(
+        forBundleIdentifier bundleIdentifier: String = ChromeChannel.stable.bundleIdentifier
+    ) -> [String] {
         let key = "AppleLanguages" as CFString
-        let domain = Self.chromeBundleIdentifier as CFString
+        let domain = bundleIdentifier as CFString
         if let values = CFPreferencesCopyAppValue(key, domain) as? [String], !values.isEmpty {
             return values
         }
         return []
     }
 
-    static let chromeBundleIdentifier = "com.google.Chrome"
+    static let chromeBundleIdentifier = ChromeChannel.stable.bundleIdentifier
 
     /// Maps a macOS language tag such as `zh-Hans-SG`, `ja-JP`, `en-GB`, `es-419` to candidate
     /// Chrome lproj names present in `available`. This is only an initial guess: the observed
@@ -293,16 +313,42 @@ public final class ChromeLocalizationCatalog: PromptLocalizationProviding {
     // MARK: - Discovery
 
     /// Finds `Google Chrome Framework.framework/Versions/<ver>/Resources` directories from the
-    /// installed/running Google Chrome app (`Versions/Current` first, then versioned dirs).
-    public static func discoverResourcesRoots() -> [URL] {
+    /// installed/running Google Chrome apps (`Versions/Current` first, then versioned dirs).
+    /// When `bundleIdentifier` or `bundleURL` is specified, that channel's bundle is searched
+    /// first, followed by other installed Chrome channels as fallback.
+    public static func discoverResourcesRoots(
+        forBundleIdentifier bundleIdentifier: String? = nil,
+        bundleURL: URL? = nil
+    ) -> [URL] {
         var appURLs: [URL] = []
-        if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: chromeBundleIdentifier) {
-            appURLs.append(url)
+        var seenAppPaths = Set<String>()
+        func addApp(_ url: URL?) {
+            guard let url else { return }
+            let path = url.standardizedFileURL.path
+            if seenAppPaths.insert(path).inserted {
+                appURLs.append(url)
+            }
         }
-        for app in NSRunningApplication.runningApplications(withBundleIdentifier: chromeBundleIdentifier) {
-            if let url = app.bundleURL { appURLs.append(url) }
+
+        addApp(bundleURL)
+
+        var orderedBundleIDs: [String] = []
+        if let bundleIdentifier {
+            orderedBundleIDs.append(bundleIdentifier)
         }
-        appURLs.append(URL(fileURLWithPath: "/Applications/Google Chrome.app"))
+        for channel in ChromeChannel.allCases where !orderedBundleIDs.contains(channel.bundleIdentifier) {
+            orderedBundleIDs.append(channel.bundleIdentifier)
+        }
+
+        for id in orderedBundleIDs {
+            for app in NSRunningApplication.runningApplications(withBundleIdentifier: id) {
+                addApp(app.bundleURL)
+            }
+            addApp(NSWorkspace.shared.urlForApplication(withBundleIdentifier: id))
+            if let channel = ChromeChannel(bundleIdentifier: id) {
+                addApp(URL(fileURLWithPath: channel.defaultAppPath))
+            }
+        }
 
         var roots: [URL] = []
         var seen = Set<String>()
@@ -314,13 +360,24 @@ public final class ChromeLocalizationCatalog: PromptLocalizationProviding {
             if seen.insert(path).inserted { roots.append(url) }
         }
         for app in appURLs {
-            let versions =
-                app.appendingPathComponent("Contents/Frameworks/Google Chrome Framework.framework")
-                .appendingPathComponent("Versions")
-            add(versions.appendingPathComponent("Current").appendingPathComponent("Resources"))
-            if let names = try? FileManager.default.contentsOfDirectory(atPath: versions.path) {
-                for name in names.sorted(by: >) where name != "Current" {
-                    add(versions.appendingPathComponent(name).appendingPathComponent("Resources"))
+            let frameworksDir = app.appendingPathComponent("Contents/Frameworks", isDirectory: true)
+            var frameworkURLs = [
+                frameworksDir.appendingPathComponent("Google Chrome Framework.framework", isDirectory: true)
+            ]
+            if let entries = try? FileManager.default.contentsOfDirectory(atPath: frameworksDir.path) {
+                for entry in entries.sorted()
+                where entry.hasSuffix(".framework") && entry != "Google Chrome Framework.framework"
+                {
+                    frameworkURLs.append(frameworksDir.appendingPathComponent(entry, isDirectory: true))
+                }
+            }
+            for framework in frameworkURLs {
+                let versions = framework.appendingPathComponent("Versions", isDirectory: true)
+                add(versions.appendingPathComponent("Current").appendingPathComponent("Resources"))
+                if let names = try? FileManager.default.contentsOfDirectory(atPath: versions.path) {
+                    for name in names.sorted(by: >) where name != "Current" {
+                        add(versions.appendingPathComponent(name).appendingPathComponent("Resources"))
+                    }
                 }
             }
         }

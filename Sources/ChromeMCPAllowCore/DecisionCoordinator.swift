@@ -19,10 +19,13 @@ public struct RequesterChain: Equatable {
 public struct UnknownRequest: Equatable {
     public let prompt: PromptSnapshot
     public let requesters: [RequesterChain]
+    /// Remote debugging TCP port the connecting client targeted, if known (e.g. 9222 or 60157).
+    public let debugPort: Int?
 
-    public init(prompt: PromptSnapshot, requesters: [RequesterChain]) {
+    public init(prompt: PromptSnapshot, requesters: [RequesterChain], debugPort: Int? = nil) {
         self.prompt = prompt
         self.requesters = requesters
+        self.debugPort = debugPort
     }
 }
 

@@ -2,77 +2,128 @@ import AppKit
 import Darwin
 import Foundation
 
-/// One client-side TCP connection to Chrome's remote debugging port.
+/// One client-side TCP connection to a Chrome remote debugging port.
 ///
-/// Identity is `(pid, localPort)`; `processName` is informational only. The kernel command
-/// name reported by `lsof` can change between polls (truncation, runtime renaming) and must not
-/// make the same socket look like a new connection.
+/// Identity is `(pid, localPort, remotePort)`; `processName` and `serverPID` are informational.
+/// The kernel command name reported by `lsof`/`libproc` can change between polls (truncation,
+/// runtime renaming) and must not make the same socket look like a new connection.
 public struct ClientConnection: Codable, Hashable, Equatable {
     public let pid: pid_t
-    /// Process command reported by `lsof` (best effort, for logging only).
+    /// Process command reported by `lsof` / `libproc` (best effort, for logging only).
     public let processName: String
-    /// Client-side ephemeral port (`127.0.0.1:<localPort>->127.0.0.1:9222`).
+    /// Client-side ephemeral port (`127.0.0.1:<localPort>->127.0.0.1:<remotePort>`).
     public let localPort: Int
+    /// Server-side Chrome debugging port (`9222`, or an ephemeral/channel port such as `60157`).
+    public let remotePort: Int
+    /// Owning Chrome main process PID when known (used to scope attribution across channels).
+    public let serverPID: pid_t?
 
-    public init(pid: pid_t, processName: String, localPort: Int) {
+    public init(
+        pid: pid_t,
+        processName: String,
+        localPort: Int,
+        remotePort: Int = 9222,
+        serverPID: pid_t? = nil
+    ) {
         self.pid = pid
         self.processName = processName
         self.localPort = localPort
+        self.remotePort = remotePort
+        self.serverPID = serverPID
+    }
+
+    public func matches(serverPID targetServerPID: pid_t?) -> Bool {
+        guard let targetServerPID, let ownServerPID = serverPID else { return true }
+        return ownServerPID == targetServerPID
     }
 
     public static func == (lhs: ClientConnection, rhs: ClientConnection) -> Bool {
-        lhs.pid == rhs.pid && lhs.localPort == rhs.localPort
+        lhs.pid == rhs.pid && lhs.localPort == rhs.localPort && lhs.remotePort == rhs.remotePort
     }
 
     public func hash(into hasher: inout Hasher) {
         hasher.combine(pid)
         hasher.combine(localPort)
+        hasher.combine(remotePort)
     }
 }
 
 public protocol ConnectionListing {
-    /// Clients with an ESTABLISHED TCP connection to the remote debugging port
+    /// Clients with an ESTABLISHED TCP connection to any active Chrome remote debugging port
     /// (the Chrome-side/server rows are excluded).
     func establishedClients() -> [ClientConnection]
-    /// Whether the remote debugging port is currently listening, if known by the lister.
+    /// Whether at least one Chrome remote debugging port is currently listening, if known.
     /// Returns `nil` when the lister cannot determine listen state without extra work.
     func isDebugPortListening() -> Bool?
+    /// Active Chrome remote debugging listeners observed during the last scan.
+    func activeDebugTargets() -> [DebugTarget]
 }
 
 public extension ConnectionListing {
     func isDebugPortListening() -> Bool? { nil }
+    func activeDebugTargets() -> [DebugTarget] { [] }
 }
 
 /// Native Darwin `libproc`-based client connection lister with a two-tier fast path:
-/// 1. Inspects only Chrome's (or the discovered listener's) socket file descriptors to find
-///    whether the debugging port is listening and which client ephemeral ports are currently
-///    ESTABLISHED (~0.04 ms, zero subprocesses).
+/// 1. Inspects only Chrome's (or the discovered listeners') socket file descriptors to find
+///    which debugging ports are listening (supporting both `9222` and dynamic/channel ports via
+///    `DevToolsActivePort` and loopback `LISTEN` sockets) and which client ephemeral ports are
+///    currently ESTABLISHED (~0.04 ms, zero subprocesses).
 /// 2. Only when the set of established client ephemeral ports changes (or a cached client PID
 ///    exits) does it scan all processes via `proc_listallpids` + `proc_pidinfo` (~0.8 ms) to map
-///    each ephemeral port back to its owning client PID.
+///    each ephemeral port back to its owning client PID and target Chrome server PID.
 public final class LibprocConnectionLister: ConnectionListing {
-    public let port: Int
-    private let serverPIDsProvider: () -> [pid_t]
+    /// Fixed port when restricted to a single port (e.g. unit tests); `nil` enables automatic
+    /// discovery across every running Chrome channel and its dynamic debugging port.
+    public let fixedPort: Int?
+    public var port: Int { fixedPort ?? 9222 }
+
+    private let processesProvider: () -> [ChromeProcessInfo]
+    private let activePortProvider: (ChromeChannel) -> UInt16?
     private let listenerProbeInterval: TimeInterval
 
+    private struct EstablishedPortPair: Hashable {
+        let serverPort: UInt16
+        let clientPort: Int
+        let serverPID: pid_t?
+    }
+
     private let lock = NSLock()
-    private var discoveredListenerPID: pid_t?
+    private var discoveredHelperListeners: [UInt16: pid_t] = [:]
     private var lastListenerProbe: Date = .distantPast
     private var lastListeningState: Bool?
-    private var cachedRemotePorts: Set<Int> = []
+    private var lastActiveTargets: [DebugTarget] = []
+    private var cachedPortPairs: Set<EstablishedPortPair> = []
     private var cachedClients: [ClientConnection] = []
 
     public init(
-        port: Int = 9222,
+        port: Int? = nil,
         listenerProbeInterval: TimeInterval = 5.0,
-        serverPIDsProvider: @escaping () -> [pid_t] = {
-            NSRunningApplication.runningApplications(withBundleIdentifier: ChromeAccessibilityController.chromeBundleIdentifier)
-                .map(\.processIdentifier)
+        processesProvider: @escaping () -> [ChromeProcessInfo] = {
+            ChromeChannel.runningApplications().map(ChromeProcessInfo.init(application:))
+        },
+        activePortProvider: @escaping (ChromeChannel) -> UInt16? = {
+            DevToolsActivePortReader.readPort(for: $0)
         }
     ) {
-        self.port = port
+        self.fixedPort = port
         self.listenerProbeInterval = listenerProbeInterval
-        self.serverPIDsProvider = serverPIDsProvider
+        self.processesProvider = processesProvider
+        self.activePortProvider = activePortProvider
+    }
+
+    public convenience init(
+        port: Int,
+        listenerProbeInterval: TimeInterval = 5.0,
+        serverPIDsProvider: @escaping () -> [pid_t]
+    ) {
+        self.init(
+            port: Optional(port),
+            listenerProbeInterval: listenerProbeInterval,
+            processesProvider: {
+                serverPIDsProvider().map { ChromeProcessInfo(pid: $0) }
+            }
+        )
     }
 
     public func isDebugPortListening() -> Bool? {
@@ -81,57 +132,98 @@ public final class LibprocConnectionLister: ConnectionListing {
         return lastListeningState
     }
 
-    public func establishedClients() -> [ClientConnection] {
-        guard port > 0, port <= Int(UInt16.max) else { return [] }
-        let targetPort = UInt16(port)
-
+    public func activeDebugTargets() -> [DebugTarget] {
         lock.lock()
-        let prevListener = discoveredListenerPID
+        defer { lock.unlock() }
+        return lastActiveTargets
+    }
+
+    public func establishedClients() -> [ClientConnection] {
+        if let fixedPort {
+            guard fixedPort > 0, fixedPort <= Int(UInt16.max) else { return [] }
+            return establishedClients(fixedPort: UInt16(fixedPort))
+        }
+        return establishedClientsAutoDiscover()
+    }
+
+    // MARK: - Fixed-port scan
+
+    private func establishedClients(fixedPort targetPort: UInt16) -> [ClientConnection] {
+        lock.lock()
+        let prevHelper = discoveredHelperListeners[targetPort]
         let prevProbe = lastListenerProbe
-        let prevPorts = cachedRemotePorts
+        let prevPairs = cachedPortPairs
         let prevClients = cachedClients
         lock.unlock()
 
-        var serverPIDs = serverPIDsProvider()
-        if let prevListener, prevListener > 0, !serverPIDs.contains(prevListener) {
-            serverPIDs.append(prevListener)
-        }
+        let processes = processesProvider()
+        var excludedPIDs = Set(processes.map(\.pid).filter { $0 > 0 })
 
-        // Tier 1: inspect server-side sockets only (~0.04 ms).
         var foundListen = false
-        var remotePorts = Set<Int>()
-        var activeListenerPID: pid_t?
-        for pid in serverPIDs where pid > 0 {
-            let inspection = Self.inspectServerSockets(pid: pid, port: targetPort)
-            if inspection.isListening {
+        var activeTargets: [DebugTarget] = []
+        var activePortPairs = Set<EstablishedPortPair>()
+        var matchedServerPID: pid_t?
+        var activeHelperPID: pid_t?
+
+        for proc in processes where proc.pid > 0 {
+            let inspection = Self.inspectServerSockets(pid: proc.pid, port: targetPort)
+            if inspection.isListening || !inspection.remotePorts.isEmpty {
                 foundListen = true
-                activeListenerPID = pid
-            }
-            if !inspection.remotePorts.isEmpty {
-                remotePorts.formUnion(inspection.remotePorts)
-                if activeListenerPID == nil { activeListenerPID = pid }
+                matchedServerPID = proc.pid
+                activeTargets.append(
+                    DebugTarget(
+                        chromePID: proc.pid,
+                        bundleIdentifier: proc.bundleIdentifier,
+                        displayName: proc.displayName,
+                        port: Int(targetPort)))
+                for remotePort in inspection.remotePorts {
+                    activePortPairs.insert(
+                        EstablishedPortPair(serverPort: targetPort, clientPort: remotePort, serverPID: proc.pid))
+                }
             }
         }
 
-        // If Chrome's main PID doesn't own the listening socket (e.g. remote debugging disabled,
-        // or a future Chrome moves the listener into a helper process), occasionally probe for
-        // the actual listener PID; otherwise avoid scanning all processes every tick.
+        if !foundListen, let prevHelper, prevHelper > 0, !excludedPIDs.contains(prevHelper) {
+            let inspection = Self.inspectServerSockets(pid: prevHelper, port: targetPort)
+            if inspection.isListening || !inspection.remotePorts.isEmpty {
+                foundListen = true
+                activeHelperPID = prevHelper
+                excludedPIDs.insert(prevHelper)
+                for remotePort in inspection.remotePorts {
+                    activePortPairs.insert(
+                        EstablishedPortPair(serverPort: targetPort, clientPort: remotePort, serverPID: nil))
+                }
+            }
+        }
+
         let now = Date()
-        if !foundListen && remotePorts.isEmpty {
+        if !foundListen {
             let shouldProbe = now.timeIntervalSince(prevProbe) >= listenerProbeInterval
             if shouldProbe {
-                if let helperPID = Self.findListenerPID(port: targetPort, excluding: Set(serverPIDs)) {
+                if let helperPID = Self.findListenerPID(port: targetPort, excluding: excludedPIDs) {
                     let inspection = Self.inspectServerSockets(pid: helperPID, port: targetPort)
-                    foundListen = inspection.isListening
-                    remotePorts = inspection.remotePorts
-                    activeListenerPID = helperPID
+                    if inspection.isListening || !inspection.remotePorts.isEmpty {
+                        foundListen = true
+                        activeHelperPID = helperPID
+                        excludedPIDs.insert(helperPID)
+                        for remotePort in inspection.remotePorts {
+                            activePortPairs.insert(
+                                EstablishedPortPair(
+                                    serverPort: targetPort, clientPort: remotePort, serverPID: nil))
+                        }
+                    }
                 }
                 lock.lock()
                 lastListenerProbe = now
-                discoveredListenerPID = activeListenerPID
-                lastListeningState = foundListen || !remotePorts.isEmpty
-                if !foundListen && remotePorts.isEmpty {
-                    cachedRemotePorts = []
+                if let activeHelperPID {
+                    discoveredHelperListeners[targetPort] = activeHelperPID
+                } else {
+                    discoveredHelperListeners.removeValue(forKey: targetPort)
+                }
+                lastListeningState = foundListen
+                lastActiveTargets = activeTargets
+                if !foundListen {
+                    cachedPortPairs = []
                     cachedClients = []
                     lock.unlock()
                     return []
@@ -139,51 +231,191 @@ public final class LibprocConnectionLister: ConnectionListing {
                 lock.unlock()
             } else {
                 lock.lock()
-                discoveredListenerPID = nil
+                discoveredHelperListeners.removeValue(forKey: targetPort)
                 lastListeningState = false
-                cachedRemotePorts = []
+                lastActiveTargets = []
+                cachedPortPairs = []
                 cachedClients = []
                 lock.unlock()
                 return []
             }
         }
 
-        let isListening = foundListen || !remotePorts.isEmpty
+        return resolveClients(
+            activeTargets: activeTargets,
+            isListening: foundListen,
+            activePortPairs: activePortPairs,
+            portToServerPID: [targetPort: matchedServerPID],
+            excludedPIDs: excludedPIDs,
+            helperUpdates: activeHelperPID.map { [targetPort: $0] } ?? [:],
+            prevPairs: prevPairs,
+            prevClients: prevClients)
+    }
 
-        if remotePorts.isEmpty {
+    // MARK: - Multi-channel auto-discovery scan
+
+    private func establishedClientsAutoDiscover() -> [ClientConnection] {
+        lock.lock()
+        let prevHelpers = discoveredHelperListeners
+        let prevProbe = lastListenerProbe
+        let prevPairs = cachedPortPairs
+        let prevClients = cachedClients
+        lock.unlock()
+
+        let processes = processesProvider()
+        var excludedPIDs = Set(processes.map(\.pid).filter { $0 > 0 })
+
+        var activeTargets: [DebugTarget] = []
+        var activePortPairs = Set<EstablishedPortPair>()
+        var portToServerPID: [UInt16: pid_t?] = [:]
+        var unmatchedCandidates: [(proc: ChromeProcessInfo, port: UInt16)] = []
+
+        // Tier 1: inspect loopback sockets directly on each running Chrome main process (~0.04 ms).
+        for proc in processes where proc.pid > 0 {
+            let inspection = Self.inspectAllLoopbackServerSockets(pid: proc.pid)
+            let filePort = proc.channel.flatMap(activePortProvider)
+            var chosenPorts = Self.selectDebugPorts(
+                listeningPorts: inspection.listeningPorts,
+                activePortFromFile: filePort)
+            if chosenPorts.isEmpty, let filePort, inspection.establishedByLocalPort[filePort] != nil {
+                chosenPorts = [filePort]
+            }
+            if chosenPorts.isEmpty {
+                if let filePort {
+                    unmatchedCandidates.append((proc: proc, port: filePort))
+                }
+                continue
+            }
+            for port in chosenPorts {
+                activeTargets.append(
+                    DebugTarget(
+                        chromePID: proc.pid,
+                        bundleIdentifier: proc.bundleIdentifier,
+                        displayName: proc.displayName,
+                        port: Int(port)))
+                portToServerPID[port] = proc.pid
+                for remotePort in inspection.establishedByLocalPort[port] ?? [] {
+                    activePortPairs.insert(
+                        EstablishedPortPair(serverPort: port, clientPort: remotePort, serverPID: proc.pid))
+                }
+            }
+        }
+
+        // Fallback for any running Chrome whose DevToolsActivePort exists on disk but is owned
+        // by a helper process rather than the browser main PID.
+        var helperUpdates: [UInt16: pid_t] = [:]
+        var probedNow = false
+        let now = Date()
+        let canProbeHelpers = now.timeIntervalSince(prevProbe) >= listenerProbeInterval
+        for candidate in unmatchedCandidates where portToServerPID[candidate.port] == nil {
+            var helperPID: pid_t?
+            if let cachedHelper = prevHelpers[candidate.port], cachedHelper > 0, !excludedPIDs.contains(cachedHelper) {
+                let check = Self.inspectServerSockets(pid: cachedHelper, port: candidate.port)
+                if check.isListening || !check.remotePorts.isEmpty {
+                    helperPID = cachedHelper
+                }
+            }
+            if helperPID == nil, canProbeHelpers {
+                probedNow = true
+                helperPID = Self.findListenerPID(port: candidate.port, excluding: excludedPIDs)
+            }
+            guard let resolvedHelper = helperPID else { continue }
+            let inspection = Self.inspectServerSockets(pid: resolvedHelper, port: candidate.port)
+            guard inspection.isListening || !inspection.remotePorts.isEmpty else { continue }
+            helperUpdates[candidate.port] = resolvedHelper
+            excludedPIDs.insert(resolvedHelper)
+            activeTargets.append(
+                DebugTarget(
+                    chromePID: candidate.proc.pid,
+                    bundleIdentifier: candidate.proc.bundleIdentifier,
+                    displayName: candidate.proc.displayName,
+                    port: Int(candidate.port)))
+            portToServerPID[candidate.port] = candidate.proc.pid
+            for remotePort in inspection.remotePorts {
+                activePortPairs.insert(
+                    EstablishedPortPair(
+                        serverPort: candidate.port, clientPort: remotePort, serverPID: candidate.proc.pid))
+            }
+        }
+
+        if probedNow {
             lock.lock()
-            discoveredListenerPID = activeListenerPID
+            lastListenerProbe = now
+            lock.unlock()
+        }
+
+        return resolveClients(
+            activeTargets: activeTargets,
+            isListening: !activeTargets.isEmpty,
+            activePortPairs: activePortPairs,
+            portToServerPID: portToServerPID,
+            excludedPIDs: excludedPIDs,
+            helperUpdates: helperUpdates,
+            prevPairs: prevPairs,
+            prevClients: prevClients)
+    }
+
+    private func resolveClients(
+        activeTargets: [DebugTarget],
+        isListening: Bool,
+        activePortPairs: Set<EstablishedPortPair>,
+        portToServerPID: [UInt16: pid_t?],
+        excludedPIDs: Set<pid_t>,
+        helperUpdates: [UInt16: pid_t],
+        prevPairs: Set<EstablishedPortPair>,
+        prevClients: [ClientConnection]
+    ) -> [ClientConnection] {
+        if activePortPairs.isEmpty {
+            lock.lock()
+            discoveredHelperListeners = helperUpdates
             lastListeningState = isListening
-            cachedRemotePorts = []
+            lastActiveTargets = activeTargets
+            cachedPortPairs = []
             cachedClients = []
             lock.unlock()
             return []
         }
 
         // Fast reuse when the set of established client ports hasn't changed and cached PIDs live.
-        if remotePorts == prevPorts,
+        if activePortPairs == prevPairs,
             !prevClients.isEmpty,
             prevClients.allSatisfy({ Self.isProcessAlive($0.pid) })
         {
             lock.lock()
-            discoveredListenerPID = activeListenerPID
+            discoveredHelperListeners = helperUpdates
             lastListeningState = isListening
+            lastActiveTargets = activeTargets
             lock.unlock()
             return prevClients
         }
 
-        // Tier 2: resolve client PIDs for the established ports (~0.8 ms, zero subprocesses).
-        var excludedPIDs = Set(serverPIDs)
-        if let activeListenerPID { excludedPIDs.insert(activeListenerPID) }
-        let clients = Self.scanClientSockets(port: targetPort, excludingPIDs: excludedPIDs)
+        // Tier 2: resolve client PIDs for all active debugging ports in a single process scan.
+        let clients = Self.scanClientSockets(serverPorts: portToServerPID, excludingPIDs: excludedPIDs)
 
         lock.lock()
-        discoveredListenerPID = activeListenerPID
+        discoveredHelperListeners = helperUpdates
         lastListeningState = isListening
-        cachedRemotePorts = remotePorts
+        lastActiveTargets = activeTargets
+        cachedPortPairs = activePortPairs
         cachedClients = clients
         lock.unlock()
         return clients
+    }
+
+    /// Selects which loopback `LISTEN` port(s) on a Chrome process represent its remote debugging
+    /// listener, preferring `DevToolsActivePort` when it matches a live listening socket.
+    static func selectDebugPorts(listeningPorts: Set<UInt16>, activePortFromFile: UInt16?) -> [UInt16] {
+        guard !listeningPorts.isEmpty else { return [] }
+        if let activePortFromFile, listeningPorts.contains(activePortFromFile) {
+            return [activePortFromFile]
+        }
+        if listeningPorts.count == 1, let single = listeningPorts.first {
+            return [single]
+        }
+        if listeningPorts.contains(9222) {
+            return [9222]
+        }
+        return listeningPorts.sorted()
     }
 
     // MARK: - libproc helpers
@@ -193,15 +425,22 @@ public final class LibprocConnectionLister: ConnectionListing {
         var remotePorts: Set<Int> = []
     }
 
+    private struct MultiPortServerInspection {
+        var listeningPorts: Set<UInt16> = []
+        var establishedByLocalPort: [UInt16: Set<Int>] = [:]
+    }
+
     private static func inspectServerSockets(pid: pid_t, port: UInt16) -> ServerSocketInspection {
         var result = ServerSocketInspection()
         forEachTCPSocket(of: pid) { family, state, ini in
             let localPort = UInt16(bigEndian: UInt16(truncatingIfNeeded: ini.insi_lport))
             guard localPort == port else { return }
             if state == TSI_S_LISTEN {
-                result.isListening = true
+                if isLocalLoopbackAddress(family: family, addr: ini.insi_laddr) {
+                    result.isListening = true
+                }
             } else if state == TSI_S_ESTABLISHED {
-                if isLoopbackAddress(family: family, addr: ini.insi_faddr) {
+                if isRemoteLoopbackAddress(family: family, addr: ini.insi_faddr) {
                     let remotePort = Int(UInt16(bigEndian: UInt16(truncatingIfNeeded: ini.insi_fport)))
                     if remotePort > 0 {
                         result.remotePorts.insert(remotePort)
@@ -212,13 +451,34 @@ public final class LibprocConnectionLister: ConnectionListing {
         return result
     }
 
+    private static func inspectAllLoopbackServerSockets(pid: pid_t) -> MultiPortServerInspection {
+        var result = MultiPortServerInspection()
+        forEachTCPSocket(of: pid) { family, state, ini in
+            let localPort = UInt16(bigEndian: UInt16(truncatingIfNeeded: ini.insi_lport))
+            guard localPort > 0 else { return }
+            guard isLocalLoopbackAddress(family: family, addr: ini.insi_laddr) else { return }
+            if state == TSI_S_LISTEN {
+                result.listeningPorts.insert(localPort)
+            } else if state == TSI_S_ESTABLISHED {
+                guard isRemoteLoopbackAddress(family: family, addr: ini.insi_faddr) else { return }
+                let remotePort = Int(UInt16(bigEndian: UInt16(truncatingIfNeeded: ini.insi_fport)))
+                if remotePort > 0 {
+                    result.establishedByLocalPort[localPort, default: []].insert(remotePort)
+                }
+            }
+        }
+        return result
+    }
+
     private static func findListenerPID(port: UInt16, excluding: Set<pid_t>) -> pid_t? {
         for pid in allProcessIDs() where pid > 0 && !excluding.contains(pid) {
             var found = false
-            forEachTCPSocket(of: pid) { _, state, ini in
+            forEachTCPSocket(of: pid) { family, state, ini in
                 guard !found, state == TSI_S_LISTEN else { return }
                 let localPort = UInt16(bigEndian: UInt16(truncatingIfNeeded: ini.insi_lport))
-                if localPort == port { found = true }
+                if localPort == port, isLocalLoopbackAddress(family: family, addr: ini.insi_laddr) {
+                    found = true
+                }
             }
             if found { return pid }
         }
@@ -226,24 +486,37 @@ public final class LibprocConnectionLister: ConnectionListing {
     }
 
     static func scanClientSockets(port: UInt16, excludingPIDs: Set<pid_t> = []) -> [ClientConnection] {
+        scanClientSockets(serverPorts: [port: nil], excludingPIDs: excludingPIDs)
+    }
+
+    static func scanClientSockets(
+        serverPorts: [UInt16: pid_t?],
+        excludingPIDs: Set<pid_t> = []
+    ) -> [ClientConnection] {
+        guard !serverPorts.isEmpty else { return [] }
         var results: [ClientConnection] = []
         var seen = Set<ClientConnection>()
         for pid in allProcessIDs() where pid > 0 && !excludingPIDs.contains(pid) {
-            var localPorts: [Int] = []
+            var matches: [(localPort: Int, remotePort: UInt16, serverPID: pid_t?)] = []
             forEachTCPSocket(of: pid) { family, state, ini in
                 guard state == TSI_S_ESTABLISHED else { return }
                 let remotePort = UInt16(bigEndian: UInt16(truncatingIfNeeded: ini.insi_fport))
-                guard remotePort == port else { return }
-                guard isLoopbackAddress(family: family, addr: ini.insi_faddr) else { return }
+                guard let serverPIDEntry = serverPorts[remotePort] else { return }
+                guard isRemoteLoopbackAddress(family: family, addr: ini.insi_faddr) else { return }
                 let localPort = Int(UInt16(bigEndian: UInt16(truncatingIfNeeded: ini.insi_lport)))
                 if localPort > 0 {
-                    localPorts.append(localPort)
+                    matches.append((localPort: localPort, remotePort: remotePort, serverPID: serverPIDEntry))
                 }
             }
-            guard !localPorts.isEmpty else { continue }
+            guard !matches.isEmpty else { continue }
             let name = processName(of: pid)
-            for localPort in localPorts {
-                let conn = ClientConnection(pid: pid, processName: name, localPort: localPort)
+            for match in matches {
+                let conn = ClientConnection(
+                    pid: pid,
+                    processName: name,
+                    localPort: match.localPort,
+                    remotePort: Int(match.remotePort),
+                    serverPID: match.serverPID)
                 if seen.insert(conn).inserted {
                     results.append(conn)
                 }
@@ -295,20 +568,46 @@ public final class LibprocConnectionLister: ConnectionListing {
         }
     }
 
-    private static func isLoopbackAddress(family: Int32, addr: in_sockinfo.__Unnamed_union_insi_faddr) -> Bool {
+    private static func isRemoteLoopbackAddress(family: Int32, addr: in_sockinfo.__Unnamed_union_insi_faddr) -> Bool {
         if family == AF_INET {
-            let ip = UInt32(bigEndian: addr.ina_46.i46a_addr4.s_addr)
-            return ip == 0x7F00_0001
+            return isLoopbackIPv4(addr.ina_46.i46a_addr4.s_addr)
         }
         if family == AF_INET6 {
-            var a6 = addr.ina_6
-            return withUnsafeBytes(of: &a6) { raw -> Bool in
-                guard raw.count >= 16 else { return false }
-                for i in 0..<15 where raw[i] != 0 { return false }
-                return raw[15] == 1
-            }
+            return isLoopbackIPv6(addr.ina_6)
         }
         return false
+    }
+
+    private static func isLocalLoopbackAddress(family: Int32, addr: in_sockinfo.__Unnamed_union_insi_laddr) -> Bool {
+        if family == AF_INET {
+            return isLoopbackIPv4(addr.ina_46.i46a_addr4.s_addr)
+        }
+        if family == AF_INET6 {
+            return isLoopbackIPv6(addr.ina_6)
+        }
+        return false
+    }
+
+    private static func isLoopbackIPv4(_ sAddr: UInt32) -> Bool {
+        UInt32(bigEndian: sAddr) == 0x7F00_0001
+    }
+
+    private static func isLoopbackIPv6(_ addr: in6_addr) -> Bool {
+        var a6 = addr
+        return withUnsafeBytes(of: &a6) { raw -> Bool in
+            guard raw.count >= 16 else { return false }
+            // ::1
+            var isV6Loopback = true
+            for i in 0..<15 where raw[i] != 0 {
+                isV6Loopback = false
+                break
+            }
+            if isV6Loopback && raw[15] == 1 { return true }
+            // ::ffff:127.0.0.1 (IPv4-mapped loopback on dual-stack sockets)
+            for i in 0..<10 where raw[i] != 0 { return false }
+            return raw[10] == 0xFF && raw[11] == 0xFF
+                && raw[12] == 127 && raw[13] == 0 && raw[14] == 0 && raw[15] == 1
+        }
     }
 
     private static func processName(of pid: pid_t) -> String {
@@ -385,7 +684,8 @@ public struct LsofConnectionLister: ConnectionListing {
                 guard let localColon = local.lastIndex(of: ":"),
                     let localPort = Int(local[local.index(after: localColon)...])
                 else { continue }
-                let connection = ClientConnection(pid: pid, processName: currentName, localPort: localPort)
+                let connection = ClientConnection(
+                    pid: pid, processName: currentName, localPort: localPort, remotePort: port)
                 if seen.insert(connection).inserted {
                     result.append(connection)
                 }
@@ -417,6 +717,7 @@ public final class ConnectionTracker {
     private var promotedAt: [ClientConnection: Date] = [:]
     private var initialized = false
     private var wasPromptVisible = false
+    private var activePromptServerPID: pid_t?
     /// Connections attributed to the prompt currently on screen; promoted to the baseline when
     /// the prompt closes.
     private var promptSessionRequesters: Set<ClientConnection> = []
@@ -441,6 +742,7 @@ public final class ConnectionTracker {
         pendingSince = [:]
         promotedAt = [:]
         wasPromptVisible = false
+        activePromptServerPID = nil
         promptSessionRequesters = []
     }
 
@@ -457,9 +759,15 @@ public final class ConnectionTracker {
 
     /// Feeds one poll result. Returns the connections attributed to the visible prompt (fresh
     /// non-baseline connections, or recently promoted ones when none are fresh); empty when no
-    /// prompt is visible.
+    /// prompt is visible. When `promptServerPID` is provided, only connections matching that
+    /// Chrome process (or connections with an unspecified `serverPID`) are attributed.
     @discardableResult
-    public func observe(_ snapshot: [ClientConnection], promptVisible: Bool, now: Date) -> [ClientConnection] {
+    public func observe(
+        _ snapshot: [ClientConnection],
+        promptVisible: Bool,
+        promptServerPID: pid_t? = nil,
+        now: Date
+    ) -> [ClientConnection] {
         let current = Set(snapshot)
         if !initialized {
             initialized = true
@@ -467,15 +775,30 @@ public final class ConnectionTracker {
             pendingSince = [:]
             promotedAt = [:]
             wasPromptVisible = promptVisible
+            activePromptServerPID = promptVisible ? promptServerPID : nil
             promptSessionRequesters = []
             return []
         }
         if promptVisible {
-            var fresh = snapshot.filter { !baseline.contains($0) }
+            if wasPromptVisible,
+                let previousPID = activePromptServerPID,
+                let currentPID = promptServerPID,
+                previousPID != currentPID
+            {
+                // Switched directly from one Chrome channel's prompt to another's: promote the
+                // previous channel's attributed requesters before evaluating the new channel.
+                let promoted = promptSessionRequesters.filter { $0.serverPID == previousPID }
+                baseline.formUnion(current.intersection(promoted))
+                promptSessionRequesters.subtract(promoted)
+                wasPromptVisible = false
+            }
+
+            let relevant = snapshot.filter { $0.matches(serverPID: promptServerPID) }
+            var fresh = relevant.filter { !baseline.contains($0) }
             if fresh.isEmpty {
                 // F5: the prompt appeared after its connection was already promoted to the
                 // baseline (busy Chrome, queued prompt). Attribute recently promoted connections.
-                fresh = snapshot.filter { connection in
+                fresh = relevant.filter { connection in
                     guard baseline.contains(connection), let promoted = promotedAt[connection] else {
                         return false
                     }
@@ -489,6 +812,7 @@ public final class ConnectionTracker {
                 }
             }
             wasPromptVisible = true
+            activePromptServerPID = promptServerPID
             return fresh
         }
         if wasPromptVisible {
@@ -498,6 +822,7 @@ public final class ConnectionTracker {
             let known = baseline.union(promptSessionRequesters)
             baseline = current.intersection(known)
             wasPromptVisible = false
+            activePromptServerPID = nil
             promptSessionRequesters = []
         }
         baseline.formIntersection(current)

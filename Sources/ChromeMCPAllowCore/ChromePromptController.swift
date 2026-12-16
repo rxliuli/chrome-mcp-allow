@@ -7,6 +7,10 @@ import Foundation
 /// identifies this particular prompt occurrence.
 public struct PromptSnapshot: Equatable {
     public let chromePID: pid_t
+    /// Bundle identifier of the Chrome channel showing the prompt (e.g. `com.google.Chrome.dev`).
+    public let chromeBundleIdentifier: String
+    /// User-facing browser name (e.g. `Google Chrome`, `Google Chrome Dev`).
+    public let chromeDisplayName: String
     public let title: String
     public let hasAllowButton: Bool
     public let hasCancelButton: Bool
@@ -23,6 +27,8 @@ public struct PromptSnapshot: Equatable {
 
     public init(
         chromePID: pid_t,
+        chromeBundleIdentifier: String = ChromeChannel.stable.bundleIdentifier,
+        chromeDisplayName: String? = nil,
         title: String,
         hasAllowButton: Bool,
         hasCancelButton: Bool,
@@ -33,6 +39,9 @@ public struct PromptSnapshot: Equatable {
         cancelButtonTitle: String? = nil
     ) {
         self.chromePID = chromePID
+        self.chromeBundleIdentifier = chromeBundleIdentifier
+        self.chromeDisplayName = chromeDisplayName
+            ?? ChromeChannel.displayName(forBundleIdentifier: chromeBundleIdentifier)
         self.title = title
         self.hasAllowButton = hasAllowButton
         self.hasCancelButton = hasCancelButton
@@ -98,29 +107,42 @@ public protocol ChromePromptControlling {
     var lastSheetScanTruncated: Bool { get }
 }
 
-/// Drives Google Chrome's native "Allow remote debugging?" dialog through macOS Accessibility.
+/// Drives Google Chrome's native "Allow remote debugging?" dialog through macOS Accessibility
+/// across all supported Chrome release channels (Stable, Beta, Dev, Canary).
 public final class ChromeAccessibilityController: ChromePromptControlling {
-    public static let chromeBundleIdentifier = "com.google.Chrome"
+    public static let chromeBundleIdentifier = ChromeChannel.stable.bundleIdentifier
+    public static let chromeBundleIdentifiers = ChromeChannel.allBundleIdentifiers
 
-    private let localization: any PromptLocalizationProviding
+    private let customLocalization: (any PromptLocalizationProviding)?
     private let stateLock = NSLock()
+    private var catalogsByBundleID: [String: ChromeLocalizationCatalog] = [:]
     private var generation: UInt64 = 0
     private var activeSheet: AXUIElement?
     private var activeChromePID: pid_t = 0
     private var observedSheetTitles: [String] = []
     private var sheetScanTruncated = false
 
-    public init(localization: any PromptLocalizationProviding = ChromeLocalizationCatalog.shared) {
-        self.localization = localization
+    public init(localization: (any PromptLocalizationProviding)? = nil) {
+        self.customLocalization = localization
     }
 
     public static func runningChromeApplications() -> [NSRunningApplication] {
-        NSRunningApplication.runningApplications(withBundleIdentifier: chromeBundleIdentifier)
+        ChromeChannel.runningApplications()
     }
 
-    /// Only posts a global keystroke when the frontmost app really is Google Chrome.
-    public static func shouldPostEscape(frontmostBundleIdentifier: String?) -> Bool {
-        frontmostBundleIdentifier == chromeBundleIdentifier
+    /// Only posts a global keystroke when the frontmost app really is a supported Google Chrome
+    /// channel (and matches the expected prompt's channel when specified).
+    public static func shouldPostEscape(
+        frontmostBundleIdentifier: String?,
+        expectedBundleIdentifier: String? = nil
+    ) -> Bool {
+        guard ChromeChannel.isSupported(bundleIdentifier: frontmostBundleIdentifier) else {
+            return false
+        }
+        if let expectedBundleIdentifier {
+            return frontmostBundleIdentifier == expectedBundleIdentifier
+        }
+        return true
     }
 
     public func isChromeRunning() -> Bool {
@@ -184,7 +206,11 @@ public final class ChromeAccessibilityController: ChromePromptControlling {
         let frontmostBundleID: String? = Self.runOnMain(timeout: 1.0) {
             NSWorkspace.shared.frontmostApplication?.bundleIdentifier
         } ?? nil
-        guard Self.shouldPostEscape(frontmostBundleIdentifier: frontmostBundleID) else {
+        guard
+            Self.shouldPostEscape(
+                frontmostBundleIdentifier: frontmostBundleID,
+                expectedBundleIdentifier: expected.chromeBundleIdentifier)
+        else {
             return .skippedNotFrontmost
         }
         guard let beforeEscape = currentPrompt(), beforeEscape == expected else {
@@ -196,24 +222,42 @@ public final class ChromeAccessibilityController: ChromePromptControlling {
 
     // MARK: - Internals
 
+    private func localizationProvider(for app: NSRunningApplication) -> any PromptLocalizationProviding {
+        if let customLocalization {
+            if let catalog = customLocalization as? ChromeLocalizationCatalog {
+                catalog.refreshIfNeeded(forChromePID: app.processIdentifier, bundleURL: app.bundleURL)
+            }
+            return customLocalization
+        }
+        let bundleID = app.bundleIdentifier ?? ChromeChannel.stable.bundleIdentifier
+        let catalog: ChromeLocalizationCatalog = withStateLock {
+            if let existing = catalogsByBundleID[bundleID] {
+                return existing
+            }
+            let created = ChromeLocalizationCatalog(bundleIdentifier: bundleID, bundleURL: app.bundleURL)
+            catalogsByBundleID[bundleID] = created
+            return created
+        }
+        catalog.refreshIfNeeded(forChromePID: app.processIdentifier, bundleURL: app.bundleURL)
+        return catalog
+    }
+
     private func resolveCurrentPrompt() -> Resolved? {
         let apps = Self.runningChromeApplications()
         var titles: [String] = []
         var titlesSeen = Set<String>()
         var truncated = false
-        var found: (pid_t, LocatedPrompt)?
+        var found: (NSRunningApplication, LocatedPrompt)?
 
         for app in apps {
-            if let catalog = localization as? ChromeLocalizationCatalog {
-                catalog.refreshIfNeeded(forChromePID: app.processIdentifier)
-            }
-            let scan = Self.scanChrome(pid: app.processIdentifier, localization: localization)
+            let loc = localizationProvider(for: app)
+            let scan = Self.scanChrome(pid: app.processIdentifier, localization: loc)
             for title in scan.observedSheetTitles where titlesSeen.insert(title).inserted {
                 titles.append(title)
             }
             if scan.truncated { truncated = true }
             if found == nil, let prompt = scan.prompt {
-                found = (app.processIdentifier, prompt)
+                found = (app, prompt)
             }
         }
 
@@ -222,11 +266,15 @@ public final class ChromeAccessibilityController: ChromePromptControlling {
         observedSheetTitles = titles
         sheetScanTruncated = truncated
 
-        guard let (pid, located) = found else {
+        guard let (app, located) = found else {
             activeSheet = nil
             activeChromePID = 0
             return nil
         }
+
+        let pid = app.processIdentifier
+        let bundleID = app.bundleIdentifier ?? ChromeChannel.stable.bundleIdentifier
+        let displayName = ChromeChannel.displayName(forBundleIdentifier: bundleID, fallback: app.localizedName)
 
         let sheetElement = (located.sheet as? SystemAXNode)?.element
         let sameSheet: Bool
@@ -242,6 +290,8 @@ public final class ChromeAccessibilityController: ChromePromptControlling {
         }
         let snapshot = PromptSnapshot(
             chromePID: pid,
+            chromeBundleIdentifier: bundleID,
+            chromeDisplayName: displayName,
             title: located.sheetTitle,
             hasAllowButton: located.allowButton != nil,
             hasCancelButton: located.cancelButton != nil,
@@ -296,12 +346,12 @@ public final class ChromeAccessibilityController: ChromePromptControlling {
     }
 }
 
-/// Lightweight main-thread `AXObserver` that listens for Chrome's `kAXSheetCreatedNotification`
-/// so the watcher wakes up immediately (~20 ms) when a prompt sheet appears instead of waiting
-/// for the next polling interval. Must be controlled from the main thread.
+/// Lightweight main-thread `AXObserver` pool that listens for `kAXSheetCreatedNotification`
+/// across all running Google Chrome channels so the watcher wakes up immediately (~20 ms) when
+/// a prompt sheet appears instead of waiting for the next polling interval. Must be controlled
+/// from the main thread.
 public final class ChromeSheetObserver {
-    private var observer: AXObserver?
-    private var observedPID: pid_t = 0
+    private var observers: [pid_t: AXObserver] = [:]
     private let onSheetCreated: () -> Void
 
     public init(onSheetCreated: @escaping () -> Void) {
@@ -312,15 +362,29 @@ public final class ChromeSheetObserver {
         detach()
     }
 
-    /// Attaches to the given Chrome PID if not already attached. Safe to call repeatedly.
+    /// Attaches to a single Chrome PID (detaching any other PIDs). Safe to call repeatedly.
     public func attach(to pid: pid_t) {
-        guard pid > 0 else {
-            detach()
-            return
-        }
-        if observedPID == pid, observer != nil { return }
-        detach()
+        sync(pids: pid > 0 ? [pid] : [])
+    }
 
+    /// Synchronizes attached `AXObserver`s with the current set of running Chrome PIDs.
+    public func sync(pids: [pid_t]) {
+        let desired = Set(pids.filter { $0 > 0 })
+        for existingPID in Array(observers.keys) where !desired.contains(existingPID) {
+            detach(pid: existingPID)
+        }
+        for pid in desired where observers[pid] == nil {
+            attachSingle(pid: pid)
+        }
+    }
+
+    public func detach() {
+        for pid in Array(observers.keys) {
+            detach(pid: pid)
+        }
+    }
+
+    private func attachSingle(pid: pid_t) {
         var created: AXObserver?
         let callback: AXObserverCallback = { _, _, _, refcon in
             guard let refcon else { return }
@@ -337,21 +401,13 @@ public final class ChromeSheetObserver {
             return
         }
         CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), .defaultMode)
-        observer = obs
-        observedPID = pid
+        observers[pid] = obs
     }
 
-    public func detach() {
-        guard let obs = observer else {
-            observedPID = 0
-            return
-        }
-        if observedPID > 0 {
-            let appElement = AXUIElementCreateApplication(observedPID)
-            AXObserverRemoveNotification(obs, appElement, kAXSheetCreatedNotification as CFString)
-        }
+    private func detach(pid: pid_t) {
+        guard let obs = observers.removeValue(forKey: pid) else { return }
+        let appElement = AXUIElementCreateApplication(pid)
+        AXObserverRemoveNotification(obs, appElement, kAXSheetCreatedNotification as CFString)
         CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), .defaultMode)
-        observer = nil
-        observedPID = 0
     }
 }

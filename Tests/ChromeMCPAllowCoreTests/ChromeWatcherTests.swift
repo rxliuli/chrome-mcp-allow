@@ -674,4 +674,101 @@ final class ChromeWatcherTests: XCTestCase {
         XCTAssertEqual(activities.first?.kind, .autoAllowed)
         XCTAssertEqual(activities.first?.summary, "pi")
     }
+
+    func testSharedPolicyAutoAllowsChromeDevOnDynamicPortAndIsolatesOtherChannel() throws {
+        var activities: [WatcherActivity] = []
+        var targetUpdates: [[DebugTarget]] = []
+        try policy.add(AllowRule(kind: .processTitle, value: "pi", displayName: "pi"))
+
+        let stablePID: pid_t = 79082
+        let devPID: pid_t = 52600
+        let stableBaseline = ClientConnection(
+            pid: 41572, processName: "node", localPort: 50001, remotePort: 9222, serverPID: stablePID)
+        let stableUnknown = ClientConnection(
+            pid: 38880, processName: "node", localPort: 50002, remotePort: 9222, serverPID: stablePID)
+        let devKnown = ClientConnection(
+            pid: 52596, processName: "node", localPort: 60456, remotePort: 60157, serverPID: devPID)
+        chains.chains[devKnown.pid] = piChain()
+        chains.chains[stableUnknown.pid] = detachedChain(mcpPID: stableUnknown.pid, triggerPID: 38879)
+
+        final class MultiChannelLister: ConnectionListing {
+            var clients: [ClientConnection] = []
+            var targets: [DebugTarget] = []
+            func establishedClients() -> [ClientConnection] { clients }
+            func isDebugPortListening() -> Bool? { !targets.isEmpty }
+            func activeDebugTargets() -> [DebugTarget] { targets }
+        }
+        let multiLister = MultiChannelLister()
+        multiLister.clients = [stableBaseline]
+        multiLister.targets = [
+            DebugTarget(chromePID: stablePID, bundleIdentifier: ChromeChannel.stable.bundleIdentifier, displayName: "Google Chrome", port: 9222),
+            DebugTarget(chromePID: devPID, bundleIdentifier: ChromeChannel.dev.bundleIdentifier, displayName: "Google Chrome Dev", port: 60157),
+        ]
+
+        watcher = ChromeWatcher(
+            controller: controller,
+            connections: multiLister,
+            chainProvider: chains,
+            policy: policy,
+            log: log,
+            pollInterval: 3600,
+            verifyTimeout: 0.15,
+            askUser: alert.ask,
+            dismissUserAlert: alert.dismiss,
+            deliverToMain: { $0() },
+            returnToQueue: { $0() }
+        )
+        watcher.onActivity = { activities.append($0) }
+        watcher.onActiveTargetsChange = { targetUpdates.append($0) }
+        watcher.startOnQueue(scheduleTimer: false)
+        watcher.setAccessibilityTrustedOnQueue(true)
+
+        // Baseline tick with Stable's existing client.
+        watcher.tick(now: t0)
+        XCTAssertEqual(targetUpdates.last?.count, 2)
+
+        // Both an unknown Stable client and a known Dev client connect; Dev shows a prompt.
+        multiLister.clients = [stableBaseline, stableUnknown, devKnown]
+        controller.showPrompt(
+            chromePID: devPID,
+            chromeBundleIdentifier: ChromeChannel.dev.bundleIdentifier,
+            chromeDisplayName: ChromeChannel.dev.displayName)
+        watcher.tick(now: t0.addingTimeInterval(0.3))
+
+        // Shared allowlist auto-approves Dev without being polluted by Stable's unknown client.
+        XCTAssertTrue(alert.asked.isEmpty)
+        XCTAssertEqual(controller.pressedActions, [.allow])
+        XCTAssertEqual(activities.count, 1)
+        XCTAssertEqual(activities.first?.kind, .autoAllowed)
+        XCTAssertEqual(activities.first?.summary, "pi")
+        XCTAssertTrue(activities.first?.detail?.contains("Google Chrome Dev (:60157)") ?? false)
+        let text = logContents(log)
+        XCTAssertTrue(text.contains("bundle_id=com.google.Chrome.dev"))
+        XCTAssertTrue(text.contains("ports=60157"))
+        XCTAssertTrue(text.contains("event=auto_allow pids=52596 rules=processTitle:pi"))
+    }
+
+    func testUnknownClientOnChromeDevCarriesChannelAndDynamicPort() {
+        let devPID: pid_t = 52600
+        let devUnknown = ClientConnection(
+            pid: 52596, processName: "node", localPort: 60456, remotePort: 60157, serverPID: devPID)
+        chains.chains[devUnknown.pid] = detachedChain(mcpPID: devUnknown.pid, triggerPID: 52595)
+        alert.answer = .allowOnce
+
+        startWatcher()
+        establishBaseline()
+
+        lister.clients = [existing, devUnknown]
+        controller.showPrompt(
+            chromePID: devPID,
+            chromeBundleIdentifier: ChromeChannel.dev.bundleIdentifier,
+            chromeDisplayName: ChromeChannel.dev.displayName)
+        watcher.tick(now: t0.addingTimeInterval(0.3))
+
+        XCTAssertEqual(alert.asked.count, 1)
+        XCTAssertEqual(alert.asked.first?.prompt.chromeBundleIdentifier, "com.google.Chrome.dev")
+        XCTAssertEqual(alert.asked.first?.prompt.chromeDisplayName, "Google Chrome Dev")
+        XCTAssertEqual(alert.asked.first?.debugPort, 60157)
+        XCTAssertEqual(controller.pressedActions, [.allow])
+    }
 }

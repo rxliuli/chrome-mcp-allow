@@ -357,5 +357,93 @@ final class ConnectionTrackerTests: XCTestCase {
         // Direct client scan (without excluding our own PID since both ends live in the test process).
         let scanned = LibprocConnectionLister.scanClientSockets(port: UInt16(port))
         XCTAssertTrue(scanned.contains(where: { $0.pid == getpid() && $0.localPort == clientPort }))
+
+        // Auto-discovery mode (port == nil) discovers the dynamic listening port and Chrome Dev target.
+        let devProcess = ChromeProcessInfo(
+            pid: getpid(),
+            bundleIdentifier: ChromeChannel.dev.bundleIdentifier)
+        let autoLister = LibprocConnectionLister(
+            processesProvider: { [devProcess] },
+            activePortProvider: { channel in channel == .dev ? UInt16(port) : nil }
+        )
+        _ = autoLister.establishedClients()
+        XCTAssertEqual(autoLister.isDebugPortListening(), true)
+        XCTAssertEqual(
+            autoLister.activeDebugTargets(),
+            [
+                DebugTarget(
+                    chromePID: getpid(),
+                    bundleIdentifier: ChromeChannel.dev.bundleIdentifier,
+                    displayName: "Google Chrome Dev",
+                    port: port)
+            ])
+
+        let tagged = LibprocConnectionLister.scanClientSockets(serverPorts: [UInt16(port): getpid()])
+        XCTAssertTrue(
+            tagged.contains(where: {
+                $0.pid == getpid() && $0.localPort == clientPort && $0.remotePort == port && $0.serverPID == getpid()
+            }))
+    }
+
+    func testSelectDebugPortsPrefersDevToolsActivePortAndFallsBackCleanly() {
+        XCTAssertEqual(
+            LibprocConnectionLister.selectDebugPorts(listeningPorts: [], activePortFromFile: 60157),
+            [])
+        XCTAssertEqual(
+            LibprocConnectionLister.selectDebugPorts(listeningPorts: [60157, 12345], activePortFromFile: 60157),
+            [60157])
+        // Stale DevToolsActivePort not in live sockets falls back to single listening socket.
+        XCTAssertEqual(
+            LibprocConnectionLister.selectDebugPorts(listeningPorts: [9333], activePortFromFile: 60157),
+            [9333])
+        // Multiple sockets with stale/missing file prefers 9222 when present, else sorted ports.
+        XCTAssertEqual(
+            LibprocConnectionLister.selectDebugPorts(listeningPorts: [9222, 60157], activePortFromFile: nil),
+            [9222])
+        XCTAssertEqual(
+            LibprocConnectionLister.selectDebugPorts(listeningPorts: [60157, 50000], activePortFromFile: nil),
+            [50000, 60157])
+    }
+
+    func testConnectionTrackerScopesAttributionByServerPIDAcrossChannels() {
+        let stablePID: pid_t = 79082
+        let devPID: pid_t = 52600
+        let stableExisting = ClientConnection(
+            pid: 41572, processName: "node", localPort: 50001, remotePort: 9222, serverPID: stablePID)
+        let stableNew = ClientConnection(
+            pid: 38880, processName: "node", localPort: 50002, remotePort: 9222, serverPID: stablePID)
+        let devNew = ClientConnection(
+            pid: 52596, processName: "node", localPort: 60456, remotePort: 60157, serverPID: devPID)
+
+        let tracker = ConnectionTracker(settleInterval: 1.5)
+        let t0 = Date(timeIntervalSince1970: 1000)
+        _ = tracker.observe([stableExisting], promptVisible: false, now: t0)
+
+        // Both Chrome Stable and Chrome Dev receive new connections, and Chrome Dev shows its prompt first.
+        let t1 = t0.addingTimeInterval(0.3)
+        let devAttributed = tracker.observe(
+            [stableExisting, stableNew, devNew],
+            promptVisible: true,
+            promptServerPID: devPID,
+            now: t1)
+        XCTAssertEqual(devAttributed, [devNew])
+
+        // Immediately switch to Chrome Stable's prompt without an intervening prompt-free tick:
+        // Chrome Dev's attributed requester is promoted and Chrome Stable gets only its own client.
+        let t2 = t1.addingTimeInterval(0.3)
+        let stableAttributed = tracker.observe(
+            [stableExisting, stableNew, devNew],
+            promptVisible: true,
+            promptServerPID: stablePID,
+            now: t2)
+        XCTAssertEqual(stableAttributed, [stableNew])
+        XCTAssertTrue(tracker.baselineConnections.contains(devNew))
+        XCTAssertFalse(tracker.baselineConnections.contains(stableNew))
+
+        // After Stable's prompt closes, both are promoted into baseline.
+        let t3 = t2.addingTimeInterval(0.3)
+        XCTAssertTrue(
+            tracker.observe([stableExisting, stableNew, devNew], promptVisible: false, now: t3).isEmpty)
+        XCTAssertEqual(tracker.baselineConnections, [stableExisting, stableNew, devNew])
     }
 }

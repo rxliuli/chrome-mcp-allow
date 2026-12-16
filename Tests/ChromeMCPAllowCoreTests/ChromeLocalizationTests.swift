@@ -247,4 +247,25 @@ final class ChromeLocalizationTests: XCTestCase {
         XCTAssertTrue(refreshed.titleMatched)
         XCTAssertEqual(refreshed.strings.locale, "ja")
     }
+
+    func testInstalledChromeDevPaksResolveWhenInstalled() throws {
+        guard FileManager.default.fileExists(atPath: ChromeChannel.dev.defaultAppPath) else {
+            throw XCTSkip("Google Chrome Dev is not installed; skipping Chrome Dev locale.pak check")
+        }
+        let roots = ChromeLocalizationCatalog.discoverResourcesRoots(
+            forBundleIdentifier: ChromeChannel.dev.bundleIdentifier)
+        let firstRoot = try XCTUnwrap(roots.first)
+        XCTAssertTrue(
+            firstRoot.path.contains("Google Chrome Dev.app"),
+            "expected Chrome Dev resources root first, got \(firstRoot.path)")
+        let catalog = ChromeLocalizationCatalog(
+            bundleIdentifier: ChromeChannel.dev.bundleIdentifier,
+            resourcesRoot: firstRoot,
+            languageTagsProvider: { [] })
+        let en = try XCTUnwrap(catalog.strings(forLocale: "en"))
+        XCTAssertEqual(en.title, "Allow remote debugging?")
+        XCTAssertEqual(en.allow, "Allow")
+        XCTAssertEqual(en.cancel, "Cancel")
+        XCTAssertFalse(en.turnOff.isEmpty)
+    }
 }

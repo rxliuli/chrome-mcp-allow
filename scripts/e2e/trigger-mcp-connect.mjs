@@ -94,7 +94,11 @@ const mcpBin = resolveMcpBinary();
 if (!mcpBin) {
     finish(false, { error: 'mcp-bin-not-found' });
 } else {
-    child = spawn(process.execPath, [mcpBin, '--autoConnect'], {
+    const mcpArgs = [mcpBin, '--autoConnect'];
+    if (process.env.CHROME_CHANNEL) {
+        mcpArgs.push(`--channel=${process.env.CHROME_CHANNEL}`);
+    }
+    child = spawn(process.execPath, mcpArgs, {
         stdio: ['pipe', 'pipe', 'pipe'],
     });
     child.stderr.on('data', (chunk) => {

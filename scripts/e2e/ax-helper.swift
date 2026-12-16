@@ -98,7 +98,13 @@ func findChromeSheet(
 }
 
 func runningChromeApps() -> [NSRunningApplication] {
-    NSRunningApplication.runningApplications(withBundleIdentifier: "com.google.Chrome")
+    let bundleIDs = [
+        "com.google.Chrome",
+        "com.google.Chrome.beta",
+        "com.google.Chrome.dev",
+        "com.google.Chrome.canary",
+    ]
+    return bundleIDs.flatMap { NSRunningApplication.runningApplications(withBundleIdentifier: $0) }
 }
 
 func findChromePrompt() -> (sheet: AXUIElement, allow: AXUIElement?, cancel: AXUIElement?)? {
