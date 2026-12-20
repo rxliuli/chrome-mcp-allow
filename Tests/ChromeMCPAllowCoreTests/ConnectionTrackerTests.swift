@@ -292,6 +292,20 @@ final class ConnectionTrackerTests: XCTestCase {
         XCTAssertTrue(tracker.observe([existing, anotherConn], promptVisible: true, now: t4).isEmpty)
     }
 
+    func testAllProcessIDsIncludesOldestAndNewestProcessesWithoutTruncation() {
+        let pids = LibprocConnectionLister.allProcessIDs()
+        XCTAssertFalse(pids.isEmpty)
+        // macOS `proc_listallpids` returns newest processes first and oldest (`launchd`, PID 1)
+        // at the tail; verifying both catches buffer-size truncation (e.g. dividing the PID count
+        // by `sizeof(pid_t)`).
+        XCTAssertTrue(
+            pids.contains(getpid()),
+            "Expected current test process PID \(getpid()) in allProcessIDs()")
+        XCTAssertTrue(
+            pids.contains(1),
+            "Expected launchd (PID 1) at the tail of allProcessIDs(); got \(pids.count) PIDs")
+    }
+
     func testLibprocConnectionListerDetectsLiveLoopbackConnectionAndListenState() throws {
         // Bind an ephemeral loopback listening socket inside this test process.
         let serverFD = Darwin.socket(AF_INET, SOCK_STREAM, 0)

@@ -525,18 +525,28 @@ public final class LibprocConnectionLister: ConnectionListing {
         return results
     }
 
-    private static func allProcessIDs() -> [pid_t] {
-        let byteCount = proc_listallpids(nil, 0)
-        guard byteCount > 0 else { return [] }
-        let capacity = Int(byteCount) / MemoryLayout<pid_t>.size + 64
-        var pids = [pid_t](repeating: 0, count: capacity)
-        let count = proc_listallpids(&pids, Int32(capacity * MemoryLayout<pid_t>.size))
-        guard count > 0 else { return [] }
-        let actualCount = min(Int(count), capacity)
-        if actualCount < pids.count {
-            pids.removeLast(pids.count - actualCount)
+    static func allProcessIDs() -> [pid_t] {
+        // `proc_listallpids(nil, 0)` returns the estimated number of PIDs (not bytes), whereas
+        // the `buffersize` parameter expects bytes (`capacity * sizeof(pid_t)`). Retry with a
+        // larger buffer if the process count grows between the size probe and the read.
+        let estimatedCount = proc_listallpids(nil, 0)
+        guard estimatedCount > 0 else { return [] }
+        var capacity = Int(estimatedCount) + 128
+        for attempt in 0..<4 {
+            var pids = [pid_t](repeating: 0, count: capacity)
+            let bufferBytes = Int32(clamping: capacity * MemoryLayout<pid_t>.size)
+            let count = proc_listallpids(&pids, bufferBytes)
+            guard count > 0 else { return [] }
+            let actualCount = min(Int(count), capacity)
+            if actualCount < capacity || attempt == 3 {
+                if actualCount < pids.count {
+                    pids.removeLast(pids.count - actualCount)
+                }
+                return pids
+            }
+            capacity = max(capacity * 2, actualCount + 256)
         }
-        return pids
+        return []
     }
 
     private static func forEachTCPSocket(
