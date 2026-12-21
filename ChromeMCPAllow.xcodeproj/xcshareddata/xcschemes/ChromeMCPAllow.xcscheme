@@ -15,7 +15,7 @@
             <BuildableReference
                BuildableIdentifier = "primary"
                BlueprintIdentifier = "C4A000020000000100000002"
-               BuildableName = "ChromeMCPAllow.app"
+               BuildableName = "Chrome MCP Allow.app"
                BlueprintName = "ChromeMCPAllow"
                ReferencedContainer = "container:ChromeMCPAllow.xcodeproj">
             </BuildableReference>
@@ -44,7 +44,7 @@
          <BuildableReference
             BuildableIdentifier = "primary"
             BlueprintIdentifier = "C4A000020000000100000002"
-            BuildableName = "ChromeMCPAllow.app"
+            BuildableName = "Chrome MCP Allow.app"
             BlueprintName = "ChromeMCPAllow"
             ReferencedContainer = "container:ChromeMCPAllow.xcodeproj">
          </BuildableReference>
@@ -61,7 +61,7 @@
          <BuildableReference
             BuildableIdentifier = "primary"
             BlueprintIdentifier = "C4A000020000000100000002"
-            BuildableName = "ChromeMCPAllow.app"
+            BuildableName = "Chrome MCP Allow.app"
             BlueprintName = "ChromeMCPAllow"
             ReferencedContainer = "container:ChromeMCPAllow.xcodeproj">
          </BuildableReference>

@@ -113,6 +113,7 @@ jobs:
           scheme: ChromeMCPAllow
           version: ${{ needs.version.outputs.version }}
           build-number: ${{ needs.version.outputs.build_number }}
+          dmg-name: ChromeMCPAllow-macos.dmg
           certificate-base64: ${{ secrets.APPLE_CERTIFICATE_DEVELOPERID_BASE64 }}
           certificate-password: ${{ secrets.APPLE_CERTIFICATE_DEVELOPERID_PASSWORD }}
           api-key: ${{ secrets.APPLE_API_KEY }}

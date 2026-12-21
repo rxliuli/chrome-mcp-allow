@@ -290,7 +290,7 @@ main() {
         fi
     fi
     local leftover
-    leftover=$(pgrep -fl "ChromeMCPAllow|identity-probe|trigger-mcp-connect|spawn-trigger" 2>/dev/null | head -5 || true)
+    leftover=$(pgrep -fl "Chrome MCP Allow|ChromeMCPAllow|identity-probe|trigger-mcp-connect|spawn-trigger" 2>/dev/null | head -5 || true)
     if [ -z "$leftover" ]; then
         echo "  PASS: no leftover test processes"
     else

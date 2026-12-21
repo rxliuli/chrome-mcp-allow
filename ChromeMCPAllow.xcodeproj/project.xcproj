@@ -45,7 +45,7 @@
       "name": "Products",
       "children": [
         { "path": "<PRODUCTS>/libChromeMCPAllowCore.a", "id": "C4A000010000000100000001", "type": "archive.ar", "index": false },
-        { "path": "<PRODUCTS>/ChromeMCPAllow.app", "id": "C4A000010000000100000002", "type": "wrapper.application", "index": false },
+        { "path": "<PRODUCTS>/Chrome MCP Allow.app", "id": "C4A000010000000100000002", "type": "wrapper.application", "index": false },
       ],
     },
   ],
@@ -68,7 +68,7 @@
     {
       "name": "ChromeMCPAllow",
       "id": "C4A000020000000100000002",
-      "product": "Products/ChromeMCPAllow.app",
+      "product": "Products/Chrome MCP Allow.app",
       "product-type": "application",
       "legacy-provisioning-style": "automatic",
       "legacy-team-id": "N2X78TUUFG",
@@ -95,7 +95,8 @@
           "-lChromeMCPAllowCore",
         ],
         "PRODUCT_BUNDLE_IDENTIFIER": "com.rxliuli.chrome-mcp-allow",
-        "PRODUCT_NAME": "ChromeMCPAllow",
+        "PRODUCT_MODULE_NAME": "ChromeMCPAllow",
+        "PRODUCT_NAME": "Chrome MCP Allow",
         "SDKROOT": "macosx",
       },
     },

@@ -264,10 +264,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
             }
         }
-        let image = NSImage(systemSymbolName: symbolName, accessibilityDescription: "ChromeMCPAllow")
+        let image = NSImage(systemSymbolName: symbolName, accessibilityDescription: "Chrome MCP Allow")
         image?.isTemplate = true
         statusItem?.button?.image = image
-        statusItem?.button?.toolTip = "ChromeMCPAllow — \(statusTooltip())"
+        statusItem?.button?.toolTip = "Chrome MCP Allow — \(statusTooltip())"
     }
 
     private func statusTitle() -> String {
@@ -416,7 +416,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(pauseItem)
 
         let quit = NSMenuItem(
-            title: "Quit ChromeMCPAllow", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+            title: "Quit Chrome MCP Allow", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         menu.addItem(quit)
     }
 
@@ -600,7 +600,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             log.log("event=launch_at_login_failed error=\(error.localizedDescription)")
             presentErrorAlert(
                 title: "Launch at Login Failed",
-                message: "Move ChromeMCPAllow.app to /Applications to enable Launch at Login.\n\n\(error.localizedDescription)"
+                message: "Move Chrome MCP Allow.app to /Applications to enable Launch at Login.\n\n\(error.localizedDescription)"
             )
         }
     }
