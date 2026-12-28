@@ -60,7 +60,7 @@ public final class ChromeWatcher {
     private let policy: PolicyStore
     private let log: AppLog
     private let coordinator: DecisionCoordinator
-    private let askUser: (UnknownRequest, @escaping (Decision?) -> Void) -> Void
+    private let askUser: (UnknownRequest, @escaping (DecisionResponse?) -> Void) -> Void
     private let dismissUserAlert: () -> Void
     private let deliverToMain: (@escaping () -> Void) -> Void
     private let returnToQueue: (@escaping () -> Void) -> Void
@@ -101,7 +101,7 @@ public final class ChromeWatcher {
         port: Int? = nil,
         pollInterval: TimeInterval = 0.3,
         verifyTimeout: TimeInterval = 1.0,
-        askUser: @escaping (UnknownRequest, @escaping (Decision?) -> Void) -> Void,
+        askUser: @escaping (UnknownRequest, @escaping (DecisionResponse?) -> Void) -> Void,
         dismissUserAlert: @escaping () -> Void,
         deliverToMain: @escaping (@escaping () -> Void) -> Void = { DispatchQueue.main.async(execute: $0) },
         returnToQueue: ((@escaping () -> Void) -> Void)? = nil
@@ -408,29 +408,33 @@ public final class ChromeWatcher {
             let ask = askUser
             let returnToQueue = returnToQueue
             deliverToMain { [weak self] in
-                ask(request) { decision in
+                ask(request) { response in
                     returnToQueue { [weak self] in
-                        self?.handleDecision(decision, for: request)
+                        self?.handleDecision(response, for: request)
                     }
                 }
             }
         }
     }
 
-    func handleDecision(_ decision: Decision?, for request: UnknownRequest) {
+    func handleDecision(_ response: DecisionResponse?, for request: UnknownRequest) {
         guard case .awaitingDecision(let pending) = session, pending == request else {
             log.log("event=decision_discarded reason=session_changed")
             return
         }
-        guard let decision else {
+        guard let response else {
             log.log("event=decision_discarded reason=no_decision")
             session = .idle
             return
         }
-        let result = coordinator.apply(decision: decision, requesters: request.requesters, prompt: request.prompt)
+        let result = coordinator.apply(
+            decision: response.decision,
+            requesters: request.requesters,
+            prompt: request.prompt,
+            selectedRules: response.selectedRules)
         if result == .dismissed || result == .dismissedWithFallback {
             let kind: WatcherActivity.Kind
-            switch decision {
+            switch response.decision {
             case .allowOnce: kind = .allowedOnce
             case .alwaysAllow: kind = .alwaysAllowed
             case .deny: kind = .denied
@@ -439,7 +443,8 @@ public final class ChromeWatcher {
                 kind: kind,
                 requesters: request.requesters,
                 prompt: request.prompt,
-                debugPort: request.debugPort)
+                debugPort: request.debugPort,
+                appliedRules: response.decision == .alwaysAllow ? response.selectedRules : nil)
         }
         session = .acted(request.prompt)
     }
@@ -450,21 +455,29 @@ public final class ChromeWatcher {
         kind: WatcherActivity.Kind,
         requesters: [RequesterChain],
         prompt: PromptSnapshot,
-        debugPort: Int?
+        debugPort: Int?,
+        appliedRules: [AllowRule]? = nil
     ) {
         guard let callback = onActivity else { return }
-        let labels = requesters.map { requester -> String in
-            if let rule = requester.matchedRule { return rule.title }
-            if let initiator = requester.identity.initiatorValue {
-                return initiator.hasPrefix("/") ? (initiator as NSString).lastPathComponent : initiator
+        let summary: String
+        let sourceDetail: String?
+        if let appliedRules, !appliedRules.isEmpty {
+            summary = appliedRules.map(\.title).joined(separator: ", ")
+            sourceDetail = appliedRules.first?.value
+        } else {
+            let labels = requesters.map { requester -> String in
+                if let rule = requester.matchedRule { return rule.title }
+                if let initiator = requester.identity.initiatorValue {
+                    return initiator.hasPrefix("/") ? (initiator as NSString).lastPathComponent : initiator
+                }
+                return requester.identity.displayNames.first ?? "pid \(requester.pid)"
             }
-            return requester.identity.displayNames.first ?? "pid \(requester.pid)"
+            summary = labels.joined(separator: ", ")
+            sourceDetail =
+                requesters.first?.identity.initiatorValue
+                ?? requesters.first?.identity.displayNames.joined(separator: " → ")
         }
-        let summary = labels.joined(separator: ", ")
         let targetDesc = debugPort.map { "\(prompt.chromeDisplayName) (:\($0))" } ?? prompt.chromeDisplayName
-        let sourceDetail =
-            requesters.first?.identity.initiatorValue
-            ?? requesters.first?.identity.displayNames.joined(separator: " → ")
         let detail = sourceDetail.map { "\(targetDesc) · \($0)" } ?? targetDesc
         let activity = WatcherActivity(kind: kind, summary: summary, detail: detail)
         deliverToMain { callback(activity) }

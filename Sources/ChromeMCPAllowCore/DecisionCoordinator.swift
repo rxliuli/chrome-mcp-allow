@@ -35,6 +35,25 @@ public enum Decision: String {
     case deny = "deny"
 }
 
+/// User response from the confirmation panel, optionally carrying explicit allow rule(s)
+/// selected by the user for `.alwaysAllow`. When `selectedRules` is nil, `DecisionCoordinator`
+/// falls back to `ProcessIdentity.defaultRule(for:)`.
+public struct DecisionResponse: Equatable {
+    public let decision: Decision
+    public let selectedRules: [AllowRule]?
+
+    public init(decision: Decision, selectedRules: [AllowRule]? = nil) {
+        self.decision = decision
+        self.selectedRules = selectedRules
+    }
+
+    public static let allowOnce = DecisionResponse(decision: .allowOnce)
+    public static let deny = DecisionResponse(decision: .deny)
+    public static func alwaysAllow(rules: [AllowRule]? = nil) -> DecisionResponse {
+        DecisionResponse(decision: .alwaysAllow, selectedRules: rules)
+    }
+}
+
 public enum PromptActionResult: Equatable {
     /// Prompt disappeared after AXPress.
     case dismissed
@@ -87,7 +106,8 @@ public final class DecisionCoordinator {
     public func apply(
         decision: Decision,
         requesters: [RequesterChain],
-        prompt: PromptSnapshot
+        prompt: PromptSnapshot,
+        selectedRules: [AllowRule]? = nil
     ) -> PromptActionResult {
         let pids = requesters.map { String($0.pid) }.joined(separator: ",")
         switch decision {
@@ -99,16 +119,32 @@ public final class DecisionCoordinator {
             log.log("event=decision_allow_once pids=\(pids) persisted=false generation=\(prompt.generation)")
         case .alwaysAllow:
             var saved: [AllowRule] = []
-            for requester in requesters {
-                guard let rule = ProcessIdentity.defaultRule(for: requester.chain) else {
-                    log.log("event=rule_skipped pid=\(requester.pid) reason=empty_chain")
-                    continue
+            if let selectedRules {
+                if selectedRules.isEmpty {
+                    log.log("event=rule_skipped pids=\(pids) reason=empty_selection")
+                } else {
+                    var seenKeys = Set<String>()
+                    for rule in selectedRules where seenKeys.insert(rule.key).inserted {
+                        do {
+                            try policy.add(rule)
+                            saved.append(rule)
+                        } catch {
+                            log.log("event=policy_save_failed rule=\(rule.key) error=\(error.localizedDescription)")
+                        }
+                    }
                 }
-                do {
-                    try policy.add(rule)
-                    saved.append(rule)
-                } catch {
-                    log.log("event=policy_save_failed rule=\(rule.key) error=\(error.localizedDescription)")
+            } else {
+                for requester in requesters {
+                    guard let rule = ProcessIdentity.defaultRule(for: requester.chain) else {
+                        log.log("event=rule_skipped pid=\(requester.pid) reason=empty_chain")
+                        continue
+                    }
+                    do {
+                        try policy.add(rule)
+                        saved.append(rule)
+                    } catch {
+                        log.log("event=policy_save_failed rule=\(rule.key) error=\(error.localizedDescription)")
+                    }
                 }
             }
             let ruleKeys = saved.map { $0.key }.joined(separator: ",")
