@@ -38,7 +38,7 @@ Grab the latest notarized DMG from [Releases](https://github.com/rxliuli/chrome-
 - **Per-app policy by process ancestry** — walks the connecting socket's parent chain (`sysctl` / `proc_pidpath`) and skips generic shells, runtimes, interpreters, and terminals so rules target the real initiating app
 - **Low-overhead detection** — native Darwin `libproc` socket inspection (no `lsof` polling) with automatic `DevToolsActivePort` & dynamic port discovery across Chrome channels, paired with multi-PID `AXObserver` (`kAXSheetCreatedNotification`), suspending timers completely when paused or Chrome is closed
 - **Multilingual Chrome UI** — reads Chrome's installed `locale.pak` directly (verified across `en`, `zh_CN`, `ja`, `de`, `fr`, `ar`) with structural fallback
-- **Non-blocking confirmation panel** — previews the exact rule **Always Allow** will save and displays the full ancestor chain with one-click copy
+- **Non-blocking confirmation panel** — pre-selects the auto-detected initiator, lets you click any eligible process in the ancestor chain to override which level **Always Allow** saves (with an inline warning for broad runtimes/shells/terminals), previews the exact rule in real time, and offers one-click copy of the full chain
 - **Menu bar controls** — allow-rule management, recent activity log, auto-reloading `policy.json`, decision log (`~/Library/Logs/ChromeMCPAllow.log` with rotation), Launch at Login, and pause/resume
 
 ## Policy
@@ -66,7 +66,7 @@ Rules are stored in `~/Library/Application Support/ChromeMCPAllow/policy.json` (
 | `processTitle` | A process in the chain has this `argv[0]` / `process.title` (e.g. `pi`) |
 | `chainSignature` | SHA-256 of the ordered runtime-only chain matches (used when no app initiator exists) |
 
-Deny and Allow Once never write to the policy file. Run the binary with `--identity <pid>` to inspect what rule the heuristic derives for any live process.
+Deny and Allow Once never write to the policy file. In the confirmation panel, you can click any eligible process in the ancestor chain (excluding `launchd`) to override the auto-detected default — choosing a parent app saves its `executablePath`, while selecting a generic runtime, shell, or terminal shows a broad-rule warning. Run the binary with `--identity <pid>` to inspect what rule the heuristic derives for any live process.
 
 ## Security & Limitations
 
