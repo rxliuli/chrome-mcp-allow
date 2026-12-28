@@ -297,4 +297,64 @@ final class DecisionCoordinatorTests: XCTestCase {
         XCTAssertTrue(text.contains("event=rule_skipped pid=999 reason=empty_chain"))
         XCTAssertTrue(text.contains("event=decision_always_allow pids=999 rules= generation=1"))
     }
+
+    func testAlwaysAllowSavesExplicitlySelectedRuleOverDefault() throws {
+        let controller = FakePromptController()
+        controller.showPrompt()
+        let prompt = try XCTUnwrap(controller.currentPrompt())
+        let coordinator = makeCoordinator(controller)
+
+        let bridgeExe = "/Applications/Imp Agent.app/Contents/MacOS/ImpAgentBridge"
+        let appExe = "/Applications/Imp Agent.app/Contents/MacOS/Imp Agent"
+        let chain = [
+            node(61001, 60500, exe: "/opt/homebrew/bin/Python", title: "/opt/homebrew/bin/Python"),
+            node(60500, 60100, exe: bridgeExe, title: bridgeExe),
+            node(60100, 1, exe: appExe, title: appExe),
+            launchdNode,
+        ]
+        let selectedRule = try XCTUnwrap(ProcessIdentity.rule(for: chain[2]))
+
+        let result = coordinator.apply(
+            decision: .alwaysAllow,
+            requesters: [requester(chain)],
+            prompt: prompt,
+            selectedRules: [selectedRule, selectedRule]
+        )
+        XCTAssertEqual(result, .dismissed)
+        XCTAssertEqual(controller.pressedActions, [.allow])
+        // Deduplicated and saved the user-selected Imp Agent rule instead of default ImpAgentBridge.
+        XCTAssertEqual(policy.rules.count, 1)
+        XCTAssertEqual(policy.rules.first?.kind, .executablePath)
+        XCTAssertEqual(policy.rules.first?.value, appExe)
+        XCTAssertEqual(policy.rules.first?.displayName, "Imp Agent")
+        XCTAssertNotNil(policy.matchingRule(for: chain))
+        let text = logContents(log)
+        XCTAssertTrue(text.contains("event=decision_always_allow pids=61001 rules=executablePath:\(appExe)"))
+    }
+
+    func testAllowOnceAndDenyIgnoreSelectedRules() throws {
+        let controller = FakePromptController()
+        controller.showPrompt()
+        let prompt = try XCTUnwrap(controller.currentPrompt())
+        let coordinator = makeCoordinator(controller)
+        let customRule = AllowRule(kind: .executablePath, value: agyExecutable, displayName: "agy")
+
+        let allowResult = coordinator.apply(
+            decision: .allowOnce,
+            requesters: [requester(agyChain())],
+            prompt: prompt,
+            selectedRules: [customRule])
+        XCTAssertEqual(allowResult, .dismissed)
+        XCTAssertTrue(policy.rules.isEmpty)
+
+        controller.showPrompt()
+        let prompt2 = try XCTUnwrap(controller.currentPrompt())
+        let denyResult = coordinator.apply(
+            decision: .deny,
+            requesters: [requester(agyChain())],
+            prompt: prompt2,
+            selectedRules: [customRule])
+        XCTAssertEqual(denyResult, .dismissed)
+        XCTAssertTrue(policy.rules.isEmpty)
+    }
 }

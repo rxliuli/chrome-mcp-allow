@@ -49,18 +49,77 @@ public enum ProcessIdentity {
 
     public static let genericPrefixes: [String] = ["iTermServer"]
 
+    private static let lowercasedGenericNames: Set<String> = Set(genericNames.map { $0.lowercased() })
+    private static let lowercasedGenericPrefixes: [String] = genericPrefixes.map { $0.lowercased() }
+
     public static func isGenericName(_ name: String) -> Bool {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         // Login shells report titles like "-zsh".
         let cleaned = trimmed.hasPrefix("-") ? String(trimmed.dropFirst()) : trimmed
         guard !cleaned.isEmpty else { return true }
-        if genericNames.contains(cleaned) { return true }
-        if cleaned.hasPrefix("python") {
-            let suffix = cleaned.dropFirst("python".count)
-            // Versioned interpreter binaries such as python3.12 are just as generic.
+        let lowered = cleaned.lowercased()
+        if lowercasedGenericNames.contains(lowered) { return true }
+        if lowered.hasPrefix("python") {
+            let suffix = lowered.dropFirst("python".count)
+            // Versioned interpreter binaries such as python3.12 or Python3.12 are just as generic.
             if !suffix.isEmpty, suffix.allSatisfy({ $0.isNumber || $0 == "." }) { return true }
         }
-        return genericPrefixes.contains { cleaned.hasPrefix($0) }
+        return lowercasedGenericPrefixes.contains { lowered.hasPrefix($0) }
+    }
+
+    /// True when the node represents `launchd` (PID 1), which is shown for context only and
+    /// must never be selected or persisted as an allow rule.
+    public static func isLaunchd(_ node: ProcessNode) -> Bool {
+        node.pid == 1 || (node.executablePath as NSString).lastPathComponent.lowercased() == "launchd"
+    }
+
+    /// True when the process is a generic runtime, wrapper, shell, interpreter, terminal, or
+    /// `launchd` (i.e. carries no app-specific identity of its own).
+    public static func isGenericProcess(_ node: ProcessNode) -> Bool {
+        identityValue(of: node) == nil
+    }
+
+    /// True when the user may select this process node in the confirmation panel.
+    public static func isSelectable(_ node: ProcessNode) -> Bool {
+        guard !isLaunchd(node) else { return false }
+        if identityValue(of: node) != nil { return true }
+        return !node.executablePath.isEmpty && node.executablePath.hasPrefix("/")
+    }
+
+    /// Derives a single-process allow rule directly from a user-selected `ProcessNode`:
+    /// - `launchd` (PID 1) always returns `nil`.
+    /// - A standalone executable returns an `executablePath` rule.
+    /// - A generic runtime with a non-generic `processTitle` (e.g. `pi` on `node`) returns a
+    ///   `processTitle` rule.
+    /// - An explicitly selected generic runtime/shell/terminal returns an `executablePath` rule
+    ///   (never a forced `chainSignature`).
+    public static func rule(for node: ProcessNode) -> AllowRule? {
+        guard !isLaunchd(node) else { return nil }
+        if let value = identityValue(of: node) {
+            if value.hasPrefix("/") {
+                let name = (value as NSString).lastPathComponent
+                return AllowRule(
+                    kind: .executablePath,
+                    value: value,
+                    displayName: name.isEmpty ? value : name,
+                    decision: .allow,
+                    createdAt: Date())
+            }
+            return AllowRule(
+                kind: .processTitle,
+                value: value,
+                displayName: value,
+                decision: .allow,
+                createdAt: Date())
+        }
+        guard !node.executablePath.isEmpty, node.executablePath.hasPrefix("/") else { return nil }
+        let name = (node.executablePath as NSString).lastPathComponent
+        return AllowRule(
+            kind: .executablePath,
+            value: node.executablePath,
+            displayName: name.isEmpty ? node.executablePath : name,
+            decision: .allow,
+            createdAt: Date())
     }
 
     /// The non-generic identity carried by one process, or nil when the process is only a
@@ -100,9 +159,7 @@ public enum ProcessIdentity {
     /// Returns an empty string when nothing remains after excluding launchd (empty or
     /// unresolvable chain), so such chains can never be hashed into a catch-all empty rule.
     public static func chainSignature(of chain: [ProcessNode]) -> String {
-        let relevant = chain.filter {
-            $0.pid != 1 && ($0.executablePath as NSString).lastPathComponent != "launchd"
-        }
+        let relevant = chain.filter { !isLaunchd($0) }
         guard !relevant.isEmpty else { return "" }
         let payload = relevant.map { "\($0.executablePath)|\($0.processTitle)" }.joined(separator: ">")
         let digest = SHA256.hash(data: Data(payload.utf8))
@@ -128,22 +185,8 @@ public enum ProcessIdentity {
     public static func defaultRule(for chain: [ProcessNode]) -> AllowRule? {
         guard !chain.isEmpty else { return nil }
         let identity = analyze(chain: chain)
-        if let value = identity.initiatorValue {
-            if value.hasPrefix("/") {
-                let name = (value as NSString).lastPathComponent
-                return AllowRule(
-                    kind: .executablePath,
-                    value: value,
-                    displayName: name.isEmpty ? value : name,
-                    decision: .allow,
-                    createdAt: Date())
-            }
-            return AllowRule(
-                kind: .processTitle,
-                value: value,
-                displayName: value,
-                decision: .allow,
-                createdAt: Date())
+        if let initiator = identity.initiator, let nodeRule = rule(for: initiator) {
+            return nodeRule
         }
         let signature = identity.chainSignature
         guard !signature.isEmpty else { return nil }

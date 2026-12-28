@@ -4,11 +4,11 @@ import XCTest
 final class TestAlertBox {
     var asked: [UnknownRequest] = []
     var dismissCount = 0
-    var answer: Decision?
+    var answer: DecisionResponse?
     var autoAnswer = true
-    var pending: [(UnknownRequest, (Decision?) -> Void)] = []
+    var pending: [(UnknownRequest, (DecisionResponse?) -> Void)] = []
 
-    func ask(_ request: UnknownRequest, completion: @escaping (Decision?) -> Void) {
+    func ask(_ request: UnknownRequest, completion: @escaping (DecisionResponse?) -> Void) {
         asked.append(request)
         if autoAnswer {
             completion(answer)
@@ -21,9 +21,9 @@ final class TestAlertBox {
         dismissCount += 1
     }
 
-    func respondFirst(_ decision: Decision?) {
+    func respondFirst(_ response: DecisionResponse?) {
         let (_, completion) = pending.removeFirst()
-        completion(decision)
+        completion(response)
     }
 }
 
@@ -152,7 +152,7 @@ final class ChromeWatcherTests: XCTestCase {
     }
 
     func testAlwaysAllowPersistsAndNextIdenticalChainAutoAllows() throws {
-        alert.answer = .alwaysAllow
+        alert.answer = .alwaysAllow()
         chains.chains[new.pid] = detachedChain(mcpPID: new.pid, triggerPID: 43488)
         startWatcher()
         establishBaseline()
@@ -495,7 +495,7 @@ final class ChromeWatcherTests: XCTestCase {
     // MARK: - F8: unresolvable chains are dropped
 
     func testRequesterWithEmptyChainIsDroppedAndRetriedWhenResolvable() {
-        alert.answer = .alwaysAllow
+        alert.answer = .alwaysAllow()
         chains.chains[new.pid] = []  // client vanished / sysctl could not resolve it
         startWatcher()
         establishBaseline()
@@ -770,5 +770,52 @@ final class ChromeWatcherTests: XCTestCase {
         XCTAssertEqual(alert.asked.first?.prompt.chromeDisplayName, "Google Chrome Dev")
         XCTAssertEqual(alert.asked.first?.debugPort, 60157)
         XCTAssertEqual(controller.pressedActions, [.allow])
+    }
+
+    func testAlwaysAllowWithSelectedAncestorRuleAutoAllowsSubsequentConnectionsUnderSameParent() throws {
+        var activities: [WatcherActivity] = []
+        let pythonExe = "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/Resources/Python.app/Contents/MacOS/Python"
+        let bridgeExe = "/Applications/Imp Agent.app/Contents/MacOS/ImpAgentBridge"
+        let impAgentExe = "/Applications/Imp Agent.app/Contents/MacOS/Imp Agent"
+
+        let firstChain = [
+            node(new.pid, 61000, exe: pythonExe, title: pythonExe),
+            node(61000, 60500, exe: nodeExecutable, title: nodeExecutable),
+            node(60500, 60100, exe: bridgeExe, title: bridgeExe),
+            node(60100, 1, exe: impAgentExe, title: impAgentExe),
+            launchdNode,
+        ]
+        // User overrides default ImpAgentBridge and chooses parent Imp Agent.
+        let parentRule = try XCTUnwrap(ProcessIdentity.rule(for: firstChain[3]))
+        alert.answer = .alwaysAllow(rules: [parentRule])
+        chains.chains[new.pid] = firstChain
+
+        startWatcher()
+        watcher.onActivity = { activities.append($0) }
+        establishBaseline()
+
+        triggerPrompt(with: new, at: t0.addingTimeInterval(0.3))
+        XCTAssertEqual(alert.asked.count, 1)
+        XCTAssertEqual(controller.pressedActions, [.allow])
+        XCTAssertEqual(policy.rules.count, 1)
+        XCTAssertEqual(policy.rules.first?.value, impAgentExe)
+        XCTAssertEqual(activities.last?.kind, .alwaysAllowed)
+        XCTAssertEqual(activities.last?.summary, "Imp Agent")
+
+        dismissPrompt(at: t0.addingTimeInterval(1.0))
+
+        // Second connection from a different child spawned under Imp Agent auto-allows!
+        let secondChain = [
+            node(secondNew.pid, 60100, exe: "/Users/rxliuli/.local/bin/other-helper", title: "other-helper"),
+            node(60100, 1, exe: impAgentExe, title: impAgentExe),
+            launchdNode,
+        ]
+        chains.chains[secondNew.pid] = secondChain
+        triggerPrompt(with: secondNew, at: t0.addingTimeInterval(1.3))
+
+        XCTAssertEqual(alert.asked.count, 1, "subsequent connection under Imp Agent must auto-allow")
+        XCTAssertEqual(controller.pressedActions, [.allow, .allow])
+        XCTAssertEqual(activities.last?.kind, .autoAllowed)
+        XCTAssertEqual(activities.last?.summary, "Imp Agent")
     }
 }

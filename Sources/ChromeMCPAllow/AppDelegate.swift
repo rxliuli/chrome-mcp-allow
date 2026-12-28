@@ -626,7 +626,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: - Unknown request confirmation panel
 
-    private func presentRequestPanel(for request: UnknownRequest, completion: @escaping (Decision?) -> Void) {
+    private func presentRequestPanel(
+        for request: UnknownRequest,
+        completion: @escaping (DecisionResponse?) -> Void
+    ) {
         // The watcher already de-duplicates per prompt; this guards against overlapping panels.
         // A dropped request must still resolve its completion, otherwise the watcher session
         // would stay wedged in `.awaitingDecision`.
@@ -638,9 +641,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         log.log("event=alert_shown pids=\(request.requesters.map { String($0.pid) }.joined(separator: ","))")
-        requestPanel.present(for: request) { [weak self] decision in
-            self?.log.log("event=alert_answer decision=\(decision?.rawValue ?? "dismissed")")
-            completion(decision)
+        requestPanel.present(for: request) { [weak self] response in
+            let decisionName = response?.decision.rawValue ?? "dismissed"
+            if let rules = response?.selectedRules, !rules.isEmpty {
+                let keys = rules.map(\.key).joined(separator: ",")
+                self?.log.log("event=alert_answer decision=\(decisionName) selected_rules=\(keys)")
+            } else {
+                self?.log.log("event=alert_answer decision=\(decisionName)")
+            }
+            completion(response)
         }
     }
 
