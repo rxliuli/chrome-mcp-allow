@@ -230,6 +230,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    private static let statusSymbolConfiguration = NSImage.SymbolConfiguration(
+        pointSize: 16,
+        weight: .medium
+    )
+
     // MARK: - Menu bar
 
     private func setupStatusItem() {
@@ -264,7 +269,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
             }
         }
-        let image = NSImage(systemSymbolName: symbolName, accessibilityDescription: "Chrome MCP Allow")
+        let image = NSImage(systemSymbolName: symbolName, accessibilityDescription: "Chrome MCP Allow")?
+            .withSymbolConfiguration(Self.statusSymbolConfiguration)
         image?.isTemplate = true
         statusItem?.button?.image = image
         statusItem?.button?.toolTip = "Chrome MCP Allow — \(statusTooltip())"
