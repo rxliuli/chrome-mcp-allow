@@ -460,4 +460,107 @@ final class ConnectionTrackerTests: XCTestCase {
             tracker.observe([stableExisting, stableNew, devNew], promptVisible: false, now: t3).isEmpty)
         XCTAssertEqual(tracker.baselineConnections, [stableExisting, stableNew, devNew])
     }
+
+    // MARK: - Sleep, display-off, screen-lock, and unreliable AX scans
+
+    func testSuspendedTimeDoesNotAdvanceSettleIntervalAcrossSleep() {
+        let tracker = ConnectionTracker(settleInterval: 1.5, recentPromotionWindow: 5.0)
+        let t0 = Date(timeIntervalSince1970: 1000)
+        _ = tracker.observe([existing], promptVisible: false, now: t0)
+
+        // New connection arrives 0.5s before sleep.
+        let t1 = t0.addingTimeInterval(0.3)
+        _ = tracker.observe([existing, newConn], promptVisible: false, now: t1)
+        XCTAssertTrue(tracker.pendingConnections.contains(newConn))
+
+        // Display/system sleeps at t1 + 0.5s for 60s.
+        let tSleep = t1.addingTimeInterval(0.5)
+        tracker.setSuspended(true, now: tSleep)
+        XCTAssertTrue(tracker.isTimeSuspended)
+
+        // Wakes 60s later; first prompt-free tick 0.3s after wake has only 0.8s of active time.
+        let tWake = tSleep.addingTimeInterval(60.0)
+        tracker.setSuspended(false, now: tWake)
+        XCTAssertFalse(tracker.isTimeSuspended)
+        XCTAssertTrue(tracker.observe([existing, newConn], promptVisible: false, now: tWake.addingTimeInterval(0.3)).isEmpty)
+        XCTAssertFalse(tracker.baselineConnections.contains(newConn), "sleep duration must not count toward settleInterval")
+        XCTAssertTrue(tracker.pendingConnections.contains(newConn))
+
+        // Prompt appears 0.6s after wake (1.1s total active time) → attributed.
+        let attributed = tracker.observe([existing, newConn], promptVisible: true, now: tWake.addingTimeInterval(0.6))
+        XCTAssertEqual(attributed, [newConn])
+    }
+
+    func testSuspendedTimeDoesNotExpireRecentPromotionWindowAcrossSleep() {
+        let tracker = ConnectionTracker(settleInterval: 1.5, recentPromotionWindow: 5.0)
+        let t0 = Date(timeIntervalSince1970: 1000)
+        _ = tracker.observe([existing], promptVisible: false, now: t0)
+
+        let t1 = t0.addingTimeInterval(0.3)
+        _ = tracker.observe([existing, newConn], promptVisible: false, now: t1)
+        let tPromoted = t1.addingTimeInterval(1.6)
+        _ = tracker.observe([existing, newConn], promptVisible: false, now: tPromoted)
+        XCTAssertTrue(tracker.baselineConnections.contains(newConn))
+        XCTAssertEqual(tracker.recentlyPromotedConnections, [newConn])
+
+        // 1.0s after promotion, system sleeps for 120s.
+        let tSleep = tPromoted.addingTimeInterval(1.0)
+        tracker.setSuspended(true, now: tSleep)
+        let tWake = tSleep.addingTimeInterval(120.0)
+        tracker.setSuspended(false, now: tWake)
+
+        // Prompt appears 1.5s after wake (2.5s active time since promotion <= 5.0s) → still attributed.
+        let attributed = tracker.observe([existing, newConn], promptVisible: true, now: tWake.addingTimeInterval(1.5))
+        XCTAssertEqual(attributed, [newConn])
+    }
+
+    func testUnreliablePromptObservationKeepsNewConnectionsPendingWithoutPromoting() {
+        let tracker = ConnectionTracker(settleInterval: 1.5, recentPromotionWindow: 5.0)
+        let t0 = Date(timeIntervalSince1970: 1000)
+        _ = tracker.observe([existing], promptVisible: false, now: t0)
+
+        // AX cannot inspect Chrome windows for 10 seconds while a new client connects.
+        let t1 = t0.addingTimeInterval(0.3)
+        XCTAssertTrue(
+            tracker.observe([existing, newConn], promptVisible: false, canObservePrompts: false, now: t1).isEmpty)
+        let t2 = t1.addingTimeInterval(10.0)
+        XCTAssertTrue(
+            tracker.observe([existing, newConn], promptVisible: false, canObservePrompts: false, now: t2).isEmpty)
+        XCTAssertFalse(tracker.baselineConnections.contains(newConn))
+        XCTAssertEqual(tracker.pendingConnections, [newConn])
+
+        // AX recovers without a prompt yet: connection still gets the full settleInterval from recovery.
+        let tRecover = t2.addingTimeInterval(0.3)
+        XCTAssertTrue(
+            tracker.observe([existing, newConn], promptVisible: false, canObservePrompts: true, now: tRecover).isEmpty)
+        XCTAssertFalse(tracker.baselineConnections.contains(newConn))
+        XCTAssertEqual(tracker.pendingConnections, [newConn])
+
+        // Prompt appears 0.5s after recovery → attributed immediately.
+        let attributed = tracker.observe(
+            [existing, newConn], promptVisible: true, canObservePrompts: true, now: tRecover.addingTimeInterval(0.5))
+        XCTAssertEqual(attributed, [newConn])
+    }
+
+    func testUnreliablePromptObservationDoesNotPrematurelyCloseActivePromptSession() {
+        let tracker = ConnectionTracker(settleInterval: 1.5)
+        let t0 = Date(timeIntervalSince1970: 1000)
+        _ = tracker.observe([existing], promptVisible: false, now: t0)
+
+        let t1 = t0.addingTimeInterval(0.3)
+        XCTAssertEqual(tracker.observe([existing, newConn], promptVisible: true, now: t1), [newConn])
+
+        // Transient AX error returns promptVisible=false with canObservePrompts=false:
+        // must NOT treat the prompt as closed or promote newConn into baseline.
+        let t2 = t1.addingTimeInterval(0.3)
+        XCTAssertTrue(
+            tracker.observe([existing, newConn], promptVisible: false, canObservePrompts: false, now: t2).isEmpty)
+        XCTAssertFalse(tracker.baselineConnections.contains(newConn))
+
+        // AX recovers and prompt is still visible → newConn is still non-baseline and attributable.
+        let t3 = t2.addingTimeInterval(0.3)
+        XCTAssertEqual(
+            tracker.observe([existing, newConn], promptVisible: true, canObservePrompts: true, now: t3),
+            [newConn])
+    }
 }

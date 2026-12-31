@@ -105,6 +105,17 @@ public protocol ChromePromptControlling {
     var lastObservedSheetTitles: [String] { get }
     /// True when the last scan hit the per-sheet node budget.
     var lastSheetScanTruncated: Bool { get }
+    /// True when the last `currentPrompt()` scan completed without Accessibility IPC errors.
+    /// Returns `false` when AX could not reliably inspect Chrome windows (e.g. during display
+    /// sleep, screen lock, or transient WindowServer/AX IPC failures).
+    var lastPromptScanReliable: Bool { get }
+    /// Raw `AXError` code from the last unreliable scan, if any (for diagnostics).
+    var lastPromptScanErrorCode: Int32? { get }
+}
+
+public extension ChromePromptControlling {
+    var lastPromptScanReliable: Bool { true }
+    var lastPromptScanErrorCode: Int32? { nil }
 }
 
 /// Drives Google Chrome's native "Allow remote debugging?" dialog through macOS Accessibility
@@ -121,6 +132,7 @@ public final class ChromeAccessibilityController: ChromePromptControlling {
     private var activeChromePID: pid_t = 0
     private var observedSheetTitles: [String] = []
     private var sheetScanTruncated = false
+    private var promptScanError: AXError?
 
     public init(localization: (any PromptLocalizationProviding)? = nil) {
         self.customLocalization = localization
@@ -155,6 +167,14 @@ public final class ChromeAccessibilityController: ChromePromptControlling {
 
     public var lastSheetScanTruncated: Bool {
         withStateLock { sheetScanTruncated }
+    }
+
+    public var lastPromptScanReliable: Bool {
+        withStateLock { promptScanError == nil }
+    }
+
+    public var lastPromptScanErrorCode: Int32? {
+        withStateLock { promptScanError?.rawValue }
     }
 
     private struct Resolved {
@@ -247,6 +267,7 @@ public final class ChromeAccessibilityController: ChromePromptControlling {
         var titles: [String] = []
         var titlesSeen = Set<String>()
         var truncated = false
+        var firstScanError: AXError?
         var found: (NSRunningApplication, LocatedPrompt)?
 
         for app in apps {
@@ -256,6 +277,9 @@ public final class ChromeAccessibilityController: ChromePromptControlling {
                 titles.append(title)
             }
             if scan.truncated { truncated = true }
+            if firstScanError == nil, let err = scan.scanError {
+                firstScanError = err
+            }
             if found == nil, let prompt = scan.prompt {
                 found = (app, prompt)
             }
@@ -265,10 +289,15 @@ public final class ChromeAccessibilityController: ChromePromptControlling {
         defer { stateLock.unlock() }
         observedSheetTitles = titles
         sheetScanTruncated = truncated
+        promptScanError = firstScanError
 
         guard let (app, located) = found else {
-            activeSheet = nil
-            activeChromePID = 0
+            // Only clear active sheet identity after a reliable scan confirms the prompt is gone;
+            // a transient AX error must not artificially bump generation on recovery.
+            if firstScanError == nil {
+                activeSheet = nil
+                activeChromePID = 0
+            }
             return nil
         }
 
@@ -320,7 +349,15 @@ public final class ChromeAccessibilityController: ChromePromptControlling {
         localization: any PromptLocalizationProviding = EnglishPromptLocalization()
     ) -> PromptScanResult {
         let appElement = AXUIElementCreateApplication(pid)
-        let windows = (SystemAXNode.attribute(appElement, kAXWindowsAttribute) as? [AXUIElement]) ?? []
+        let result = SystemAXNode.attributeResult(appElement, kAXWindowsAttribute)
+        if let error = result.error {
+            return PromptScanResult(
+                prompt: nil,
+                observedSheetTitles: [],
+                truncated: false,
+                scanError: error)
+        }
+        let windows = (result.value as? [AXUIElement]) ?? []
         let roots: [any AXTreeNode] = windows.map { SystemAXNode($0) }
         return PromptLocator.scan(in: roots, localization: localization)
     }

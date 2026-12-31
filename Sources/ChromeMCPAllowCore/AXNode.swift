@@ -10,9 +10,23 @@ public protocol AXTreeNode {
     var children: [any AXTreeNode] { get }
     /// Attached sheets (`AXSheets` attribute). Empty when the element does not expose one.
     var sheets: [any AXTreeNode] { get }
+    /// Attached sheets along with any Accessibility IPC error encountered while querying them.
+    func readSheets() -> (nodes: [any AXTreeNode], error: AXError?)
+    /// Child nodes along with any Accessibility IPC error encountered while querying them.
+    func readChildren() -> (nodes: [any AXTreeNode], error: AXError?)
     /// Performs `AXPress` on the element. Returns the accessibility error code
     /// (`.success` == 0 when the action was accepted).
     func performPress() -> AXError
+}
+
+public extension AXTreeNode {
+    func readSheets() -> (nodes: [any AXTreeNode], error: AXError?) {
+        (sheets, nil)
+    }
+
+    func readChildren() -> (nodes: [any AXTreeNode], error: AXError?) {
+        (children, nil)
+    }
 }
 
 /// Live accessibility element backed by `AXUIElement`.
@@ -36,23 +50,53 @@ public struct SystemAXNode: AXTreeNode {
     }
 
     public var children: [any AXTreeNode] {
-        let elements = (SystemAXNode.attribute(element, kAXChildrenAttribute) as? [AXUIElement]) ?? []
-        return elements.map { SystemAXNode($0) }
+        readChildren().nodes
     }
 
     public var sheets: [any AXTreeNode] {
-        let elements = (SystemAXNode.attribute(element, "AXSheets") as? [AXUIElement]) ?? []
-        return elements.map { SystemAXNode($0) }
+        readSheets().nodes
+    }
+
+    public func readSheets() -> (nodes: [any AXTreeNode], error: AXError?) {
+        let result = SystemAXNode.attributeResult(element, "AXSheets")
+        if let error = result.error {
+            return error == .attributeUnsupported ? ([], nil) : ([], error)
+        }
+        let elements = (result.value as? [AXUIElement]) ?? []
+        return (elements.map { SystemAXNode($0) }, nil)
+    }
+
+    public func readChildren() -> (nodes: [any AXTreeNode], error: AXError?) {
+        let result = SystemAXNode.attributeResult(element, kAXChildrenAttribute)
+        if let error = result.error {
+            return error == .attributeUnsupported ? ([], nil) : ([], error)
+        }
+        let elements = (result.value as? [AXUIElement]) ?? []
+        return (elements.map { SystemAXNode($0) }, nil)
     }
 
     public func performPress() -> AXError {
         AXUIElementPerformAction(element, kAXPressAction as CFString)
     }
 
-    public static func attribute(_ element: AXUIElement, _ name: String) -> AnyObject? {
+    /// Copies an Accessibility attribute, preserving any non-empty IPC error so callers can
+    /// distinguish an unreliable scan (e.g. `.cannotComplete`, `.apiDisabled`) from a clean
+    /// empty result (`.success` / `.noValue`).
+    public static func attributeResult(_ element: AXUIElement, _ name: String) -> (value: AnyObject?, error: AXError?) {
         var value: AnyObject?
         let error = AXUIElementCopyAttributeValue(element, name as CFString, &value)
-        return error == .success ? value : nil
+        if error == .success {
+            return (value, nil)
+        }
+        if error == .noValue {
+            return (nil, nil)
+        }
+        return (nil, error)
+    }
+
+    public static func attribute(_ element: AXUIElement, _ name: String) -> AnyObject? {
+        let result = attributeResult(element, name)
+        return result.error == nil ? result.value : nil
     }
 }
 
@@ -87,6 +131,23 @@ public struct PromptScanResult {
     public let observedSheetTitles: [String]
     /// True when the button search inside a sheet hit its node budget.
     public let truncated: Bool
+    /// First Accessibility IPC error encountered while querying Chrome windows/sheets, if any.
+    /// `nil` indicates a clean scan where `prompt == nil` reliably means no prompt is visible.
+    public let scanError: AXError?
+
+    public var isReliable: Bool { scanError == nil }
+
+    public init(
+        prompt: LocatedPrompt?,
+        observedSheetTitles: [String],
+        truncated: Bool,
+        scanError: AXError? = nil
+    ) {
+        self.prompt = prompt
+        self.observedSheetTitles = observedSheetTitles
+        self.truncated = truncated
+        self.scanError = scanError
+    }
 }
 
 /// Locates Chrome's remote-debugging prompt inside the Accessibility tree.
@@ -217,17 +278,30 @@ public enum PromptLocator {
                 truncated: truncated)
         }
 
+        var firstScanError: AXError?
         for root in roots {
             // Check AXSheets first: when the sheet is found there, skip enumerating root.children
             // altogether (avoids per-child cross-process AX IPC on every window).
-            for sheet in root.sheets {
+            let sheetsResult = root.readSheets()
+            if firstScanError == nil, let err = sheetsResult.error {
+                firstScanError = err
+            }
+            for sheet in sheetsResult.nodes {
                 if let match = inspect(sheet: sheet) { return match }
             }
-            for child in root.children where child.role == sheetRole {
+            let childrenResult = root.readChildren()
+            if firstScanError == nil, let err = childrenResult.error {
+                firstScanError = err
+            }
+            for child in childrenResult.nodes where child.role == sheetRole {
                 if let match = inspect(sheet: child) { return match }
             }
         }
-        return PromptScanResult(prompt: nil, observedSheetTitles: observedTitles, truncated: truncated)
+        return PromptScanResult(
+            prompt: nil,
+            observedSheetTitles: observedTitles,
+            truncated: truncated,
+            scanError: firstScanError)
     }
 
     public static func locatePrompt(

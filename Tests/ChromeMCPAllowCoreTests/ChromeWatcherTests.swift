@@ -818,4 +818,242 @@ final class ChromeWatcherTests: XCTestCase {
         XCTAssertEqual(activities.last?.kind, .autoAllowed)
         XCTAssertEqual(activities.last?.summary, "Imp Agent")
     }
+
+    // MARK: - Display sleep, system sleep, screen lock, and AX failure handling
+
+    /// Regression test for issue #3: client connects while lid is closed (display asleep),
+    /// system sleeps for 20s, and prompt becomes visible right after lid reopens.
+    func testConnectionDuringDisplaySleepAndSystemSleepAutoApprovesOnWake() throws {
+        try policy.add(AllowRule(kind: .executablePath, value: agyExecutable, displayName: "agy"))
+        chains.chains[new.pid] = agyChain()
+        startWatcher()
+        establishBaseline()
+
+        // 20:32:19 — Lid closes (display turns off).
+        watcher.setDisplayAsleepOnQueue(true, now: t0.addingTimeInterval(1.0))
+
+        // 20:32:22 ~ 20:32:24 — Client connects while display is off; AX returns no prompt.
+        // Even if ticks/nudges fire during display sleep, connection must NOT settle into baseline.
+        lister.clients = [existing, new]
+        controller.clearPrompt()
+        watcher.tick(now: t0.addingTimeInterval(4.0))
+        watcher.tick(now: t0.addingTimeInterval(6.0))
+
+        // 20:32:24 ~ 20:32:43 — System enters clamshell sleep for 20 seconds.
+        watcher.setSystemSleepingOnQueue(true, now: t0.addingTimeInterval(6.0))
+        watcher.tick(now: t0.addingTimeInterval(26.0))
+
+        // 20:32:43 — Lid opens: system wakes and display turns on.
+        let tWake = t0.addingTimeInterval(26.0)
+        watcher.setSystemSleepingOnQueue(false, now: tWake)
+        watcher.setDisplayAsleepOnQueue(false, now: tWake)
+
+        // 20:32:44 — Prompt becomes visible on wake → client is attributed and auto-approved.
+        controller.showPrompt()
+        watcher.tick(now: tWake.addingTimeInterval(0.3))
+
+        XCTAssertTrue(alert.asked.isEmpty)
+        XCTAssertEqual(controller.pressedActions, [.allow])
+        let text = logContents(log)
+        XCTAssertFalse(text.contains("event=no_new_client"))
+        XCTAssertTrue(text.contains("event=auto_allow pids=43489 rules=executablePath:\(agyExecutable)"))
+        XCTAssertTrue(text.contains("event=environment_state reason=display_sleep suspended=true"))
+        XCTAssertTrue(text.contains("event=environment_state reason=display_wake suspended=false"))
+    }
+
+    func testConnectionBeforeSleepRemainsAttributableAfterLongSleepWhenPromptAppearsAfterWake() throws {
+        try policy.add(AllowRule(kind: .processTitle, value: "pi", displayName: "pi"))
+        chains.chains[new.pid] = piChain()
+        startWatcher()
+        establishBaseline()
+
+        // Client connects 1.0s before display sleeps; Chrome hasn't exposed the sheet yet.
+        lister.clients = [existing, new]
+        watcher.tick(now: t0.addingTimeInterval(0.3))
+
+        // Display sleeps and system sleeps for 60s.
+        watcher.setDisplayAsleepOnQueue(true, now: t0.addingTimeInterval(1.3))
+        watcher.setSystemSleepingOnQueue(true, now: t0.addingTimeInterval(2.0))
+
+        let tWake = t0.addingTimeInterval(62.0)
+        watcher.setSystemSleepingOnQueue(false, now: tWake)
+        watcher.setDisplayAsleepOnQueue(false, now: tWake)
+
+        // First tick after wake (0.2s): sheet still not exposed yet; must not prematurely settle.
+        watcher.tick(now: tWake.addingTimeInterval(0.2))
+        XCTAssertTrue(controller.pressedActions.isEmpty)
+
+        // Sheet becomes visible 0.5s after wake → auto-approved.
+        controller.showPrompt()
+        watcher.tick(now: tWake.addingTimeInterval(0.5))
+
+        XCTAssertTrue(alert.asked.isEmpty)
+        XCTAssertEqual(controller.pressedActions, [.allow])
+    }
+
+    func testRecentlyPromotedConnectionSurvivesLongSleepAndAutoApprovesOnWake() throws {
+        try policy.add(AllowRule(kind: .processTitle, value: "pi", displayName: "pi"))
+        chains.chains[new.pid] = piChain()
+        startWatcher()
+        establishBaseline()
+
+        // Client connects and settles into baseline 0.5s before sleep.
+        lister.clients = [existing, new]
+        watcher.tick(now: t0.addingTimeInterval(0.3))
+        watcher.tick(now: t0.addingTimeInterval(2.0))
+
+        watcher.setDisplayAsleepOnQueue(true, now: t0.addingTimeInterval(2.5))
+        watcher.setSystemSleepingOnQueue(true, now: t0.addingTimeInterval(3.0))
+
+        // Wakes 120s later; prompt appears 1.0s after wake (1.5s active time since promotion <= 5.0s).
+        let tWake = t0.addingTimeInterval(123.0)
+        watcher.setSystemSleepingOnQueue(false, now: tWake)
+        watcher.setDisplayAsleepOnQueue(false, now: tWake)
+
+        controller.showPrompt()
+        watcher.tick(now: tWake.addingTimeInterval(1.0))
+
+        XCTAssertTrue(alert.asked.isEmpty)
+        XCTAssertEqual(controller.pressedActions, [.allow])
+        XCTAssertTrue(logContents(log).contains("event=auto_allow pids=43489"))
+    }
+
+    func testScreenLockSuspendsPollingAndAutoApprovesOnUnlock() throws {
+        try policy.add(AllowRule(kind: .processTitle, value: "pi", displayName: "pi"))
+        chains.chains[new.pid] = piChain()
+        startWatcher()
+        establishBaseline()
+
+        watcher.setScreenLockedOnQueue(true, now: t0.addingTimeInterval(1.0))
+        let promptReadsBefore = controller.currentPromptCalls
+        let listerCallsBefore = lister.listCalls
+
+        lister.clients = [existing, new]
+        controller.showPrompt()
+        watcher.tick(now: t0.addingTimeInterval(10.0))
+        XCTAssertEqual(controller.currentPromptCalls, promptReadsBefore, "locked screen must not poll AX")
+        XCTAssertEqual(lister.listCalls, listerCallsBefore, "locked screen must not scan connections")
+        XCTAssertTrue(controller.pressedActions.isEmpty)
+
+        // Screen unlocks 5 minutes later → immediate tick attributes and auto-approves without baseline reset.
+        let tUnlock = t0.addingTimeInterval(301.0)
+        watcher.setScreenLockedOnQueue(false, now: tUnlock)
+        watcher.tick(now: tUnlock)
+
+        XCTAssertTrue(alert.asked.isEmpty)
+        XCTAssertEqual(controller.pressedActions, [.allow])
+    }
+
+    func testUnreliableAXScanDoesNotPromotePendingConnectionOrDismissPendingAlert() throws {
+        try policy.add(AllowRule(kind: .processTitle, value: "pi", displayName: "pi"))
+        chains.chains[new.pid] = piChain()
+        startWatcher()
+        establishBaseline()
+
+        // AX scan fails for 5 seconds while a new client connects.
+        controller.lastPromptScanReliable = false
+        controller.lastPromptScanErrorCode = AXError.cannotComplete.rawValue
+        lister.clients = [existing, new]
+        watcher.tick(now: t0.addingTimeInterval(0.3))
+        watcher.tick(now: t0.addingTimeInterval(5.3))
+        XCTAssertTrue(controller.pressedActions.isEmpty)
+        let failedLog = logContents(log)
+        XCTAssertEqual(failedLog.components(separatedBy: "event=ax_scan_failed").count - 1, 1)
+
+        // AX recovers and exposes the prompt → still attributed and auto-approved!
+        controller.lastPromptScanReliable = true
+        controller.lastPromptScanErrorCode = nil
+        controller.showPrompt()
+        watcher.tick(now: t0.addingTimeInterval(5.6))
+
+        XCTAssertEqual(controller.pressedActions, [.allow])
+        let recoveredLog = logContents(log)
+        XCTAssertTrue(recoveredLog.contains("event=ax_scan_recovered"))
+        XCTAssertTrue(recoveredLog.contains("event=auto_allow pids=43489"))
+
+        // Also verify an open unknown-client alert is NOT dismissed by a transient AX scan failure.
+        dismissPrompt(at: t0.addingTimeInterval(6.0))
+        alert.autoAnswer = false
+        chains.chains[secondNew.pid] = detachedChain(mcpPID: secondNew.pid, triggerPID: 52000)
+        triggerPrompt(with: secondNew, at: t0.addingTimeInterval(6.3))
+        XCTAssertEqual(alert.asked.count, 1)
+        XCTAssertEqual(alert.dismissCount, 0)
+
+        controller.clearPrompt()
+        controller.lastPromptScanReliable = false
+        controller.lastPromptScanErrorCode = AXError.cannotComplete.rawValue
+        watcher.tick(now: t0.addingTimeInterval(6.6))
+        XCTAssertEqual(alert.dismissCount, 0, "transient AX error must not dismiss an open confirmation panel")
+
+        // When AX recovers and confirms prompt is still visible, user decision still applies cleanly.
+        controller.lastPromptScanReliable = true
+        controller.lastPromptScanErrorCode = nil
+        controller.showPrompt()
+        alert.respondFirst(.allowOnce)
+    }
+
+    func testStillVisiblePromptRetriesAfterSleepWakeCycle() throws {
+        try policy.add(AllowRule(kind: .processTitle, value: "pi", displayName: "pi"))
+        chains.chains[new.pid] = piChain()
+        startWatcher()
+        establishBaseline()
+
+        // Press has no effect and fallback does not clear (e.g. lid closing mid-press).
+        controller.pressBehaviors = [.pressedNoEffect, .pressedNoEffect]
+        controller.fallbackClearsPrompt = false
+        controller.fallbackResult = .notDismissed
+        triggerPrompt(with: new, at: t0.addingTimeInterval(0.3))
+        XCTAssertEqual(controller.pressedActions, [.allow, .allow])
+
+        // While still awake, does not spam retries on subsequent ticks.
+        watcher.tick(now: t0.addingTimeInterval(0.6))
+        XCTAssertEqual(controller.pressedActions, [.allow, .allow])
+
+        // Display sleeps and wakes; press now succeeds cleanly.
+        controller.fallbackClearsPrompt = true
+        watcher.setDisplayAsleepOnQueue(true, now: t0.addingTimeInterval(1.0))
+        watcher.setDisplayAsleepOnQueue(false, now: t0.addingTimeInterval(20.0))
+        watcher.tick(now: t0.addingTimeInterval(20.0))
+
+        XCTAssertEqual(controller.pressedActions, [.allow, .allow, .allow])
+        XCTAssertNil(controller.prompt)
+    }
+
+    func testTimerSuspendsDuringDisplaySleepSystemSleepAndScreenLock() {
+        watcher = ChromeWatcher(
+            controller: controller,
+            connections: lister,
+            chainProvider: chains,
+            policy: policy,
+            log: log,
+            pollInterval: 3600,
+            verifyTimeout: 0.15,
+            askUser: alert.ask,
+            dismissUserAlert: alert.dismiss,
+            deliverToMain: { $0() },
+            returnToQueue: { $0() }
+        )
+        watcher.startOnQueue(scheduleTimer: true)
+        watcher.setAccessibilityTrustedOnQueue(true)
+        XCTAssertTrue(watcher.isTimerActive)
+
+        watcher.setDisplayAsleepOnQueue(true, now: t0)
+        XCTAssertFalse(watcher.isTimerActive)
+
+        watcher.setSystemSleepingOnQueue(true, now: t0.addingTimeInterval(1.0))
+        watcher.setScreenLockedOnQueue(true, now: t0.addingTimeInterval(1.0))
+        XCTAssertFalse(watcher.isTimerActive)
+
+        // Clearing only two of three flags keeps timer suspended.
+        watcher.setSystemSleepingOnQueue(false, now: t0.addingTimeInterval(10.0))
+        watcher.setDisplayAsleepOnQueue(false, now: t0.addingTimeInterval(10.0))
+        XCTAssertFalse(watcher.isTimerActive, "timer must stay suspended while screen is still locked")
+
+        // Clearing the final flag re-arms the timer.
+        watcher.setScreenLockedOnQueue(false, now: t0.addingTimeInterval(15.0))
+        XCTAssertTrue(watcher.isTimerActive)
+
+        watcher.stopOnQueue()
+        XCTAssertFalse(watcher.isTimerActive)
+    }
 }

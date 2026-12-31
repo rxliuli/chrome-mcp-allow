@@ -80,6 +80,8 @@ final class FakePromptController: ChromePromptControlling {
     var chromeRunning = true
     var lastObservedSheetTitles: [String] = []
     var lastSheetScanTruncated = false
+    var lastPromptScanReliable = true
+    var lastPromptScanErrorCode: Int32?
     private(set) var pressedActions: [PromptAction] = []
     private(set) var fallbackCalls = 0
     private(set) var currentPromptCalls = 0
@@ -190,6 +192,8 @@ final class FakeAXNode: AXTreeNode {
     let title: String
     let children: [any AXTreeNode]
     let sheets: [any AXTreeNode]
+    var sheetsError: AXError?
+    var childrenError: AXError?
     var pressError: AXError
     private(set) var pressCount = 0
 
@@ -199,6 +203,8 @@ final class FakeAXNode: AXTreeNode {
         title: String = "",
         children: [any AXTreeNode] = [],
         sheets: [any AXTreeNode] = [],
+        sheetsError: AXError? = nil,
+        childrenError: AXError? = nil,
         pressError: AXError = .success
     ) {
         self.role = role
@@ -206,7 +212,17 @@ final class FakeAXNode: AXTreeNode {
         self.title = title
         self.children = children
         self.sheets = sheets
+        self.sheetsError = sheetsError
+        self.childrenError = childrenError
         self.pressError = pressError
+    }
+
+    func readSheets() -> (nodes: [any AXTreeNode], error: AXError?) {
+        (sheets, sheetsError)
+    }
+
+    func readChildren() -> (nodes: [any AXTreeNode], error: AXError?) {
+        (children, childrenError)
     }
 
     func performPress() -> AXError {
