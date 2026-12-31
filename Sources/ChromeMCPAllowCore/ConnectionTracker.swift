@@ -723,14 +723,20 @@ public final class ConnectionTracker {
     public let recentPromotionWindow: TimeInterval
 
     private var baseline: Set<ClientConnection> = []
-    private var pendingSince: [ClientConnection: Date] = [:]
-    private var promotedAt: [ClientConnection: Date] = [:]
+    private var pendingSince: [ClientConnection: TimeInterval] = [:]
+    private var promotedAt: [ClientConnection: TimeInterval] = [:]
     private var initialized = false
     private var wasPromptVisible = false
     private var activePromptServerPID: pid_t?
     /// Connections attributed to the prompt currently on screen; promoted to the baseline when
     /// the prompt closes.
     private var promptSessionRequesters: Set<ClientConnection> = []
+    /// Cumulative active observation time (seconds). Pauses during system sleep, display sleep,
+    /// screen lock, and unreliable AX scans so non-observable wall time never expires
+    /// `settleInterval` or `recentPromotionWindow`.
+    private var activeClock: TimeInterval = 0
+    private var lastActiveSample: Date?
+    private var suspended = false
 
     public init(settleInterval: TimeInterval = 1.5, recentPromotionWindow: TimeInterval = 5.0) {
         self.settleInterval = settleInterval
@@ -743,6 +749,22 @@ public final class ConnectionTracker {
     public var pendingConnections: Set<ClientConnection> { Set(pendingSince.keys) }
     /// Baseline connections promoted by the settle timer (not part of the initial baseline).
     public var recentlyPromotedConnections: Set<ClientConnection> { Set(promotedAt.keys) }
+    /// True while active observation time is frozen (display sleep, system sleep, or screen lock).
+    public var isTimeSuspended: Bool { suspended }
+
+    /// Suspends or resumes the active-time clock used for `settleInterval` and
+    /// `recentPromotionWindow` without modifying `baseline` or pending connections.
+    public func setSuspended(_ isSuspended: Bool, now: Date) {
+        guard suspended != isSuspended else { return }
+        if isSuspended {
+            advanceActiveClock(to: now)
+            suspended = true
+            lastActiveSample = nil
+        } else {
+            suspended = false
+            lastActiveSample = now
+        }
+    }
 
     /// Forgets tracking state and treats `snapshot` as the known baseline (used on start, while
     /// paused, without Accessibility permission, or while Chrome is not running).
@@ -754,6 +776,8 @@ public final class ConnectionTracker {
         wasPromptVisible = false
         activePromptServerPID = nil
         promptSessionRequesters = []
+        activeClock = 0
+        lastActiveSample = nil
     }
 
     /// Marks connections as requesters of the currently visible prompt so they are promoted to
@@ -771,11 +795,16 @@ public final class ConnectionTracker {
     /// non-baseline connections, or recently promoted ones when none are fresh); empty when no
     /// prompt is visible. When `promptServerPID` is provided, only connections matching that
     /// Chrome process (or connections with an unspecified `serverPID`) are attributed.
+    ///
+    /// Pass `canObservePrompts: false` when Accessibility cannot reliably inspect Chrome windows:
+    /// new connections are kept pending without advancing `settleInterval` or promoting them into
+    /// `baseline`, and `recentPromotionWindow` does not expire while observation is unreliable.
     @discardableResult
     public func observe(
         _ snapshot: [ClientConnection],
         promptVisible: Bool,
         promptServerPID: pid_t? = nil,
+        canObservePrompts: Bool = true,
         now: Date
     ) -> [ClientConnection] {
         let current = Set(snapshot)
@@ -787,9 +816,16 @@ public final class ConnectionTracker {
             wasPromptVisible = promptVisible
             activePromptServerPID = promptVisible ? promptServerPID : nil
             promptSessionRequesters = []
+            activeClock = 0
+            lastActiveSample = (!suspended && canObservePrompts) ? now : nil
             return []
         }
         if promptVisible {
+            if !suspended && canObservePrompts {
+                advanceActiveClock(to: now)
+            } else {
+                lastActiveSample = nil
+            }
             if wasPromptVisible,
                 let previousPID = activePromptServerPID,
                 let currentPID = promptServerPID,
@@ -812,7 +848,7 @@ public final class ConnectionTracker {
                     guard baseline.contains(connection), let promoted = promotedAt[connection] else {
                         return false
                     }
-                    return now.timeIntervalSince(promoted) <= recentPromotionWindow
+                    return (activeClock - promoted) <= recentPromotionWindow
                 }
             }
             if !wasPromptVisible {
@@ -825,6 +861,24 @@ public final class ConnectionTracker {
             activePromptServerPID = promptServerPID
             return fresh
         }
+
+        if suspended || !canObservePrompts {
+            // While display/system sleep, screen lock, or an AX IPC error prevents reliably
+            // seeing prompts, freeze active time and keep new connections pending instead of
+            // promoting them into baseline or closing an active prompt session.
+            lastActiveSample = nil
+            baseline.formIntersection(current)
+            for connection in current where !baseline.contains(connection) {
+                if pendingSince[connection] == nil {
+                    pendingSince[connection] = activeClock
+                }
+            }
+            pendingSince = pendingSince.filter { current.contains($0.key) }
+            promotedAt = promotedAt.filter { baseline.contains($0.key) && current.contains($0.key) }
+            return []
+        }
+
+        advanceActiveClock(to: now)
         if wasPromptVisible {
             // Prompt just closed: promote only the connections that existed before the prompt
             // or were attributed to it. A connection that appeared only after the prompt
@@ -838,17 +892,28 @@ public final class ConnectionTracker {
         baseline.formIntersection(current)
         for connection in current where !baseline.contains(connection) {
             if let since = pendingSince[connection] {
-                if now.timeIntervalSince(since) >= settleInterval {
+                if (activeClock - since) >= settleInterval {
                     baseline.insert(connection)
                     pendingSince.removeValue(forKey: connection)
-                    promotedAt[connection] = now
+                    promotedAt[connection] = activeClock
                 }
             } else {
-                pendingSince[connection] = now
+                pendingSince[connection] = activeClock
             }
         }
         pendingSince = pendingSince.filter { current.contains($0.key) }
         promotedAt = promotedAt.filter { baseline.contains($0.key) && current.contains($0.key) }
         return []
+    }
+
+    private func advanceActiveClock(to now: Date) {
+        guard !suspended else { return }
+        if let last = lastActiveSample {
+            let delta = now.timeIntervalSince(last)
+            if delta > 0 {
+                activeClock += delta
+            }
+        }
+        lastActiveSample = now
     }
 }

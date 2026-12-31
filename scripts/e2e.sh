@@ -307,7 +307,7 @@ run_scenario_a() {
     check "A trigger result file written" wait_for 16 "result-A.json" test -s "$result"
     check "A MCP trigger connected and list_pages succeeded" json_ok "$result"
     check "A Chrome prompt detected via AX (app log)" wait_for 4 "prompt_detected (A)" log_after_has "$applog" "$a_lines" "event=prompt_detected"
-    check "A prompt identity/generation and match kind logged" log_after_has_regex "$applog" "$a_lines" 'event=prompt_detected chrome_pid=[0-9]+ title="[^"]+" generation=[0-9]+ match=(pak|title|structure) locale=[A-Za-z0-9_]+ allow_title="[^"]+" cancel_title="[^"]+"'
+    check "A prompt identity/generation and match kind logged" log_after_has_regex "$applog" "$a_lines" 'event=prompt_detected chrome_pid=[0-9]+ (bundle_id=[^ ]+ )?title="[^"]+" generation=[0-9]+ match=(pak|title|structure) locale=[A-Za-z0-9_]+ allow_title="[^"]+" cancel_title="[^"]+"'
     check "A observed AXSheet titles logged for diagnosis" log_after_has_regex "$applog" "$a_lines" 'event=observed_sheets titles="[^"]+"'
     check "A new client attributed to connection" log_after_has "$applog" "$a_lines" "event=new_clients"
     check "A auto-approved without user action (auto_allow)" log_after_has "$applog" "$a_lines" "event=auto_allow"

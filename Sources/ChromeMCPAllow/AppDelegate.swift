@@ -1,5 +1,6 @@
 import AppKit
 import ChromeMCPAllowCore
+import CoreGraphics
 import Foundation
 import ServiceManagement
 
@@ -13,6 +14,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var sheetObserver: ChromeSheetObserver?
     private var watcher: ChromeWatcher!
     private var workspaceObservers: [NSObjectProtocol] = []
+    private var distributedObservers: [NSObjectProtocol] = []
 
     private var status: ChromeWatcher.Status = .stopped
     private var chromeHealth: ChromeHealth = .chromeNotRunning
@@ -107,6 +109,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         lastTrusted = Permission.hasAccessibility
         watcher.setAccessibilityTrusted(lastTrusted)
+        syncInitialEnvironmentState()
         syncChromeRunningState()
         watcher.start()
         if !lastTrusted {
@@ -129,6 +132,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             NSWorkspace.shared.notificationCenter.removeObserver(token)
         }
         workspaceObservers.removeAll()
+        for token in distributedObservers {
+            DistributedNotificationCenter.default().removeObserver(token)
+        }
+        distributedObservers.removeAll()
         watcher?.stop()
         instanceLock?.release()
     }
@@ -159,7 +166,133 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.syncChromeRunningState()
             self?.watcher?.nudge()
         }
-        workspaceObservers = [launchToken, termToken]
+        let willSleepToken = nc.addObserver(
+            forName: NSWorkspace.willSleepNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.watcher?.setSystemSleeping(true)
+        }
+        let didWakeToken = nc.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.handleSystemWake()
+        }
+        let screensSleepToken = nc.addObserver(
+            forName: NSWorkspace.screensDidSleepNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.watcher?.setDisplayAsleep(true)
+        }
+        let screensWakeToken = nc.addObserver(
+            forName: NSWorkspace.screensDidWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.handleDisplayWake()
+        }
+        let sessionResignToken = nc.addObserver(
+            forName: NSWorkspace.sessionDidResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.watcher?.setScreenLocked(true)
+        }
+        let sessionBecomeToken = nc.addObserver(
+            forName: NSWorkspace.sessionDidBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.handleScreenUnlock()
+        }
+        workspaceObservers = [
+            launchToken,
+            termToken,
+            willSleepToken,
+            didWakeToken,
+            screensSleepToken,
+            screensWakeToken,
+            sessionResignToken,
+            sessionBecomeToken,
+        ]
+
+        let dnc = DistributedNotificationCenter.default()
+        let lockToken = dnc.addObserver(
+            forName: Notification.Name("com.apple.screenIsLocked"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.watcher?.setScreenLocked(true)
+        }
+        let unlockToken = dnc.addObserver(
+            forName: Notification.Name("com.apple.screenIsUnlocked"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.handleScreenUnlock()
+        }
+        distributedObservers = [lockToken, unlockToken]
+    }
+
+    private func syncInitialEnvironmentState() {
+        watcher?.setDisplayAsleep(Self.currentDisplaySleepState() ?? false)
+        watcher?.setScreenLocked(Self.isScreenCurrentlyLocked())
+    }
+
+    private func handleSystemWake() {
+        watcher?.setSystemSleeping(false)
+        if let displayAsleep = Self.currentDisplaySleepState() {
+            watcher?.setDisplayAsleep(displayAsleep)
+        }
+        watcher?.setScreenLocked(Self.isScreenCurrentlyLocked())
+        syncChromeRunningState()
+        watcher?.nudge()
+    }
+
+    private func handleDisplayWake() {
+        watcher?.setDisplayAsleep(false)
+        watcher?.setScreenLocked(Self.isScreenCurrentlyLocked())
+        syncChromeRunningState()
+        watcher?.nudge()
+    }
+
+    private func handleScreenUnlock() {
+        watcher?.setScreenLocked(false)
+        watcher?.setSystemSleeping(false)
+        watcher?.setDisplayAsleep(Self.currentDisplaySleepState() ?? false)
+        syncChromeRunningState()
+        watcher?.nudge()
+    }
+
+    private static func currentDisplaySleepState() -> Bool? {
+        var count: UInt32 = 0
+        guard CGGetOnlineDisplayList(0, nil, &count) == .success, count > 0 else {
+            return nil
+        }
+        var displays = [CGDirectDisplayID](repeating: 0, count: Int(count))
+        guard CGGetOnlineDisplayList(count, &displays, &count) == .success, count > 0 else {
+            return nil
+        }
+        return displays.prefix(Int(count)).allSatisfy { CGDisplayIsAsleep($0) != 0 }
+    }
+
+    private static func isScreenCurrentlyLocked() -> Bool {
+        guard let session = CGSessionCopyCurrentDictionary() as? [String: Any] else {
+            return false
+        }
+        if let onConsole = session[kCGSessionOnConsoleKey as String] as? NSNumber, !onConsole.boolValue {
+            return true
+        }
+        if let locked = session["CGSSessionScreenIsLocked"] as? Bool {
+            return locked
+        }
+        if let lockedNum = session["CGSSessionScreenIsLocked"] as? NSNumber {
+            return lockedNum.boolValue
+        }
+        return false
     }
 
     private func syncChromeRunningState() {

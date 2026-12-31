@@ -337,4 +337,21 @@ final class PromptLocatorTests: XCTestCase {
         XCTAssertNotNil(located)
         XCTAssertEqual(window.childrenAccessCount, 0, "matching via AXSheets must skip enumerating window children")
     }
+
+    func testWindowAXErrorMarksPromptScanAsUnreliable() {
+        let failingWindow = FakeAXNode(
+            role: "AXWindow",
+            title: "Google Chrome",
+            sheetsError: .cannotComplete)
+        let scan = PromptLocator.scan(in: [failingWindow])
+        XCTAssertNil(scan.prompt)
+        XCTAssertFalse(scan.isReliable)
+        XCTAssertEqual(scan.scanError, .cannotComplete)
+
+        let cleanWindow = FakeAXNode(role: "AXWindow", title: "Google Chrome")
+        let cleanScan = PromptLocator.scan(in: [cleanWindow])
+        XCTAssertNil(cleanScan.prompt)
+        XCTAssertTrue(cleanScan.isReliable)
+        XCTAssertNil(cleanScan.scanError)
+    }
 }

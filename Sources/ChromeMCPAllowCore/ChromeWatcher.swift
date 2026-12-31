@@ -64,6 +64,7 @@ public final class ChromeWatcher {
     private let dismissUserAlert: () -> Void
     private let deliverToMain: (@escaping () -> Void) -> Void
     private let returnToQueue: (@escaping () -> Void) -> Void
+    private let nowProvider: () -> Date
     private let queue: DispatchQueue
     private var timer: DispatchSourceTimer?
     private var currentTimerInterval: TimeInterval = 0
@@ -73,12 +74,17 @@ public final class ChromeWatcher {
     private var paused = false
     private var running = false
     private var chromeLikelyRunning = true
+    private var systemSleeping = false
+    private var displayAsleep = false
+    private var screenLocked = false
     /// Baseline must be re-snapshotted before attributing anything (start, resume, permission
     /// regained, Chrome relaunched, or Chrome was not running).
     private var needsBaselineReset = true
     /// Diagnostics: last AXSheet titles logged so we don't repeat the same line every tick.
     private var lastLoggedSheetTitles: [String] = []
     private var loggedSheetScanTruncated = false
+    private var lastLoggedScanReliable = true
+    private var lastLoggedScanErrorCode: Int32?
 
     private enum Session {
         case idle
@@ -87,9 +93,16 @@ public final class ChromeWatcher {
         /// Alert presented to the user; waiting for a decision.
         case awaitingDecision(UnknownRequest)
         /// Decision applied for this exact prompt; waiting for it to disappear.
-        case acted(PromptSnapshot)
+        /// `dismissed` is false when all AXPress/fallback attempts left the prompt visible
+        /// (e.g. lid closed mid-press), allowing a clean retry after wake.
+        case acted(PromptSnapshot, dismissed: Bool)
     }
     private var session: Session = .idle
+
+    /// Monotonic awake clock (excludes system sleep and wall-clock adjustments).
+    public static func monotonicAwakeDate() -> Date {
+        Date(timeIntervalSinceReferenceDate: ProcessInfo.processInfo.systemUptime)
+    }
 
     public init(
         controller: ChromePromptControlling,
@@ -104,7 +117,8 @@ public final class ChromeWatcher {
         askUser: @escaping (UnknownRequest, @escaping (DecisionResponse?) -> Void) -> Void,
         dismissUserAlert: @escaping () -> Void,
         deliverToMain: @escaping (@escaping () -> Void) -> Void = { DispatchQueue.main.async(execute: $0) },
-        returnToQueue: ((@escaping () -> Void) -> Void)? = nil
+        returnToQueue: ((@escaping () -> Void) -> Void)? = nil,
+        nowProvider: @escaping () -> Date = ChromeWatcher.monotonicAwakeDate
     ) {
         let queue = DispatchQueue(label: "com.rxliuli.chrome-mcp-allow.watcher")
         self.queue = queue
@@ -120,6 +134,7 @@ public final class ChromeWatcher {
         self.dismissUserAlert = dismissUserAlert
         self.deliverToMain = deliverToMain
         self.returnToQueue = returnToQueue ?? { work in queue.async(execute: work) }
+        self.nowProvider = nowProvider
         self.coordinator = DecisionCoordinator(
             controller: controller, policy: policy, log: log, verifyTimeout: verifyTimeout)
     }
@@ -152,10 +167,38 @@ public final class ChromeWatcher {
         queue.async { [weak self] in self?.setChromeRunningOnQueue(isRunning) }
     }
 
+    /// Notifies the watcher of macOS system sleep/wake transitions.
+    public func setSystemSleeping(_ sleeping: Bool) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.setSystemSleepingOnQueue(sleeping, now: self.nowProvider())
+        }
+    }
+
+    /// Notifies the watcher of display sleep/wake transitions (e.g. lid close / display off).
+    public func setDisplayAsleep(_ asleep: Bool) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.setDisplayAsleepOnQueue(asleep, now: self.nowProvider())
+        }
+    }
+
+    /// Notifies the watcher of screen lock/unlock or console session transitions.
+    public func setScreenLocked(_ locked: Bool) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.setScreenLockedOnQueue(locked, now: self.nowProvider())
+        }
+    }
+
     /// Requests an immediate out-of-band tick (e.g. triggered by `AXObserver` when Chrome
-    /// creates a sheet), cutting prompt detection latency well below the poll interval.
+    /// creates a sheet or on wake/unlock), cutting prompt detection latency well below the poll
+    /// interval.
     public func nudge() {
-        queue.async { [weak self] in self?.tick(now: Date()) }
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.tick(now: self.nowProvider())
+        }
     }
 
     // MARK: - Queue-confined control (internal for tests)
@@ -166,6 +209,7 @@ public final class ChromeWatcher {
         scheduleTimerEnabled = scheduleTimer
         chromeLikelyRunning = controller.isChromeRunning()
         needsBaselineReset = true
+        tracker.setSuspended(isEnvironmentSuspended, now: nowProvider())
         let portDesc = port.map(String.init) ?? "auto"
         log.log("event=watcher_started interval_ms=\(Int(pollInterval * 1000)) port=\(portDesc) policy=\(policy.policyURL.path)")
         if !chromeLikelyRunning {
@@ -226,11 +270,63 @@ public final class ChromeWatcher {
         syncTimerOnQueue()
     }
 
+    /// True while system sleep, display sleep, or screen lock prevents reliably observing
+    /// Chrome's Accessibility sheets.
+    var isEnvironmentSuspended: Bool {
+        systemSleeping || displayAsleep || screenLocked
+    }
+
+    func setSystemSleepingOnQueue(_ sleeping: Bool, now: Date) {
+        guard systemSleeping != sleeping else { return }
+        let wasSuspended = isEnvironmentSuspended
+        systemSleeping = sleeping
+        handleEnvironmentSuspensionChange(
+            reason: sleeping ? "system_sleep" : "system_wake",
+            wasSuspended: wasSuspended,
+            now: now)
+    }
+
+    func setDisplayAsleepOnQueue(_ asleep: Bool, now: Date) {
+        guard displayAsleep != asleep else { return }
+        let wasSuspended = isEnvironmentSuspended
+        displayAsleep = asleep
+        handleEnvironmentSuspensionChange(
+            reason: asleep ? "display_sleep" : "display_wake",
+            wasSuspended: wasSuspended,
+            now: now)
+    }
+
+    func setScreenLockedOnQueue(_ locked: Bool, now: Date) {
+        guard screenLocked != locked else { return }
+        let wasSuspended = isEnvironmentSuspended
+        screenLocked = locked
+        handleEnvironmentSuspensionChange(
+            reason: locked ? "screen_locked" : "screen_unlocked",
+            wasSuspended: wasSuspended,
+            now: now)
+    }
+
+    private func handleEnvironmentSuspensionChange(reason: String, wasSuspended: Bool, now: Date) {
+        let nowSuspended = isEnvironmentSuspended
+        log.log(
+            "event=environment_state reason=\(reason) suspended=\(nowSuspended) system_sleeping=\(systemSleeping) display_asleep=\(displayAsleep) screen_locked=\(screenLocked)"
+        )
+        if wasSuspended != nowSuspended {
+            tracker.setSuspended(nowSuspended, now: now)
+            if !nowSuspended, case .acted(_, dismissed: false) = session {
+                // Previous press left the prompt on screen (e.g. lid closed mid-action);
+                // allow re-evaluation now that the display/session is active again.
+                session = .idle
+            }
+        }
+        syncTimerOnQueue()
+    }
+
     /// True when the background polling timer is currently armed (internal for tests).
     var isTimerActive: Bool { timer != nil }
 
     private func syncTimerOnQueue() {
-        guard scheduleTimerEnabled, running, trusted, !paused, chromeLikelyRunning else {
+        guard scheduleTimerEnabled, running, trusted, !paused, chromeLikelyRunning, !isEnvironmentSuspended else {
             cancelTimerOnQueue()
             return
         }
@@ -247,7 +343,10 @@ public final class ChromeWatcher {
         let source = DispatchSource.makeTimerSource(queue: queue)
         let leewayMs = desiredInterval >= 1.0 ? 250 : 80
         source.schedule(deadline: .now(), repeating: desiredInterval, leeway: .milliseconds(leewayMs))
-        source.setEventHandler { [weak self] in self?.tick(now: Date()) }
+        source.setEventHandler { [weak self] in
+            guard let self else { return }
+            self.tick(now: self.nowProvider())
+        }
         timer = source
         currentTimerInterval = desiredInterval
         source.resume()
@@ -279,6 +378,12 @@ public final class ChromeWatcher {
             return
         }
 
+        // Display off, screen locked, or system sleeping: Chrome's AX sheets are not reliably
+        // exposed. Preserve baseline and pending state without advancing settle timers.
+        guard !isEnvironmentSuspended else {
+            return
+        }
+
         // Chrome not running: no prompt and no clients; skip both AX and connection probes.
         guard controller.isChromeRunning() else {
             needsBaselineReset = true
@@ -292,6 +397,8 @@ public final class ChromeWatcher {
         // Check the prompt before listing connections: any connection that caused a visible
         // prompt has already been established, so the snapshot taken afterwards includes it.
         let prompt = controller.currentPrompt()
+        let scanReliable = controller.lastPromptScanReliable
+        logScanReliabilityDiagnostics(scanReliable: scanReliable)
         logSheetDiagnostics(prompt: prompt)
         let snapshot = connections.establishedClients()
         updateActiveTargets(connections.activeDebugTargets())
@@ -304,6 +411,11 @@ public final class ChromeWatcher {
         syncTimerOnQueue()
 
         if needsBaselineReset {
+            if prompt == nil, !scanReliable {
+                // Wait for a reliable AX scan before snapshotting baseline so connections arriving
+                // during an AX outage aren't absorbed into baseline before their prompt appears.
+                return
+            }
             tracker.reset(to: snapshot)
             needsBaselineReset = false
             log.log("event=baseline_reset connections=\(snapshot.count)")
@@ -315,7 +427,14 @@ public final class ChromeWatcher {
             snapshot,
             promptVisible: prompt != nil,
             promptServerPID: prompt?.chromePID,
+            canObservePrompts: scanReliable,
             now: now)
+
+        // When AX could not reliably inspect Chrome windows and no prompt was seen, do not
+        // misinterpret the failed scan as "prompt vanished".
+        if prompt == nil, !scanReliable {
+            return
+        }
 
         switch session {
         case .idle:
@@ -351,7 +470,7 @@ public final class ChromeWatcher {
                 )
                 dismissPendingAlert()
             }
-        case .acted(let actedPrompt):
+        case .acted(let actedPrompt, _):
             if prompt == nil || prompt != actedPrompt {
                 // Same prompt dismissed, or replaced by a new prompt that needs its own decision.
                 session = .idle
@@ -396,10 +515,11 @@ public final class ChromeWatcher {
             ?? port
         if requesters.allSatisfy({ $0.matchedRule != nil }) {
             let result = coordinator.autoAllow(requesters: requesters, prompt: prompt)
-            if result == .dismissed || result == .dismissedWithFallback {
+            let dismissed = result == .dismissed || result == .dismissedWithFallback
+            if dismissed {
                 emitActivity(kind: .autoAllowed, requesters: requesters, prompt: prompt, debugPort: debugPort)
             }
-            session = .acted(prompt)
+            session = .acted(prompt, dismissed: dismissed)
         } else {
             let request = UnknownRequest(prompt: prompt, requesters: requesters, debugPort: debugPort)
             session = .awaitingDecision(request)
@@ -432,7 +552,8 @@ public final class ChromeWatcher {
             requesters: request.requesters,
             prompt: request.prompt,
             selectedRules: response.selectedRules)
-        if result == .dismissed || result == .dismissedWithFallback {
+        let dismissed = result == .dismissed || result == .dismissedWithFallback
+        if dismissed {
             let kind: WatcherActivity.Kind
             switch response.decision {
             case .allowOnce: kind = .allowedOnce
@@ -446,7 +567,7 @@ public final class ChromeWatcher {
                 debugPort: request.debugPort,
                 appliedRules: response.decision == .alwaysAllow ? response.selectedRules : nil)
         }
-        session = .acted(request.prompt)
+        session = .acted(request.prompt, dismissed: dismissed)
     }
 
     // MARK: - Helpers
@@ -481,6 +602,22 @@ public final class ChromeWatcher {
         let detail = sourceDetail.map { "\(targetDesc) · \($0)" } ?? targetDesc
         let activity = WatcherActivity(kind: kind, summary: summary, detail: detail)
         deliverToMain { callback(activity) }
+    }
+
+    private func logScanReliabilityDiagnostics(scanReliable: Bool) {
+        let errorCode = controller.lastPromptScanErrorCode
+        if !scanReliable {
+            if lastLoggedScanReliable || lastLoggedScanErrorCode != errorCode {
+                lastLoggedScanReliable = false
+                lastLoggedScanErrorCode = errorCode
+                let codeDesc = errorCode.map(String.init) ?? "unknown"
+                log.log("event=ax_scan_failed err=\(codeDesc)")
+            }
+        } else if !lastLoggedScanReliable {
+            lastLoggedScanReliable = true
+            lastLoggedScanErrorCode = nil
+            log.log("event=ax_scan_recovered")
+        }
     }
 
     private func logSheetDiagnostics(prompt: PromptSnapshot?) {
