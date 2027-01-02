@@ -3,10 +3,14 @@ import ChromeMCPAllowCore
 import CoreGraphics
 import Foundation
 import ServiceManagement
+import SwiftUI
 
-final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var statusItem: NSStatusItem!
-    private var statusMenu: NSMenu!
+    private var popover: NSPopover!
+    private let popoverModel = MenuBarPopoverModel()
+    private var globalClickMonitor: Any?
+    private var localKeyMonitor: Any?
     private let policyStore = PolicyStore()
     private let log = AppLog()
     private var instanceLock: SingleInstanceLock?
@@ -20,7 +24,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var chromeHealth: ChromeHealth = .chromeNotRunning
     private var activeDebugTargets: [DebugTarget] = []
     private var policyLoadError: String?
-    private var paused = false
     private var lastTrusted = false
     private var permissionTimer: Timer?
     private var permissionTimerInterval: TimeInterval = 0
@@ -31,19 +34,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let maxRecentActivities = 10
 
     private let requestPanel = RequestPanelController()
-
-    private static let ruleDateFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.dateStyle = .medium
-        formatter.timeStyle = .short
-        return formatter
-    }()
-
-    private static let activityTimeFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "HH:mm:ss"
-        return formatter
-    }()
 
     // MARK: - Lifecycle
 
@@ -67,6 +57,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             policyLoadError = error.localizedDescription
             log.log("event=policy_load_failed path=\(policyStore.policyURL.path) error=\(error.localizedDescription)")
         }
+        syncPopoverModel()
         log.log(
             "event=app_started pid=\(getpid()) policy=\(policyStore.policyURL.path) log=\(log.fileURL.path)")
 
@@ -120,6 +111,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        stopPopoverEventMonitors()
         permissionTimer?.invalidate()
         permissionTimer = nil
         autoAllowFlashTimer?.invalidate()
@@ -308,7 +300,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func setupPolicyFileWatcher() {
         let fileWatcher = PolicyFileWatcher(policyURL: policyStore.policyURL) { [weak self] in
-            self?.reloadPolicyFromDisk(showErrorAlert: false, source: "auto")
+            self?.reloadPolicyFromDisk(source: "auto")
         }
         fileWatcher.start()
         policyFileWatcher = fileWatcher
@@ -351,6 +343,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if activity.kind == .autoAllowed {
             flashAutoAllowIcon()
         }
+        syncPopoverModel()
     }
 
     private func flashAutoAllowIcon() {
@@ -368,15 +361,132 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         weight: .medium
     )
 
-    // MARK: - Menu bar
+    // MARK: - Menu bar & Popover
 
     private func setupStatusItem() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        let menu = NSMenu()
-        menu.delegate = self
-        statusItem.menu = menu
-        statusMenu = menu
+        if let button = statusItem.button {
+            button.target = self
+            button.action = #selector(togglePopover(_:))
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        }
+
+        popoverModel.isRunningFromAppBundle = isRunningFromAppBundle
+        popoverModel.onRemoveRule = { [weak self] rule in
+            self?.removeRule(rule)
+        }
+        popoverModel.onUndoRemoveRule = { [weak self] rule in
+            self?.undoRemoveRule(rule)
+        }
+        popoverModel.onClearActivity = { [weak self] in
+            self?.clearRecentActivity()
+        }
+        popoverModel.onToggleLaunchAtLogin = { [weak self] in
+            self?.toggleLaunchAtLogin()
+        }
+        popoverModel.onOpenPolicyFile = { [weak self] in
+            self?.closePopover()
+            self?.openPolicyFile()
+        }
+        popoverModel.onOpenLogFile = { [weak self] in
+            self?.closePopover()
+            self?.openLogFile()
+        }
+        popoverModel.onGrantAccessibility = { [weak self] in
+            self?.closePopover()
+            self?.grantAccessibility()
+        }
+        popoverModel.onQuit = {
+            NSApp.terminate(nil)
+        }
+
+        let hostingController = NSHostingController(rootView: MenuBarPopoverView(model: popoverModel))
+        hostingController.sizingOptions = [.preferredContentSize]
+
+        let popover = NSPopover()
+        popover.contentViewController = hostingController
+        popover.behavior = .transient
+        popover.animates = true
+        popover.delegate = self
+        self.popover = popover
+
         updateStatusItem()
+    }
+
+    private func syncPopoverModel() {
+        popoverModel.status = status
+        popoverModel.chromeHealth = chromeHealth
+        popoverModel.activeDebugTargets = activeDebugTargets
+        popoverModel.policyLoadError = policyLoadError
+        popoverModel.rules = policyStore.rules
+        popoverModel.recentActivities = recentActivities
+        popoverModel.isRunningFromAppBundle = isRunningFromAppBundle
+        if isRunningFromAppBundle {
+            popoverModel.launchAtLoginEnabled = SMAppService.mainApp.status == .enabled
+        }
+    }
+
+    @objc private func togglePopover(_ sender: AnyObject?) {
+        if popover.isShown {
+            closePopover()
+        } else {
+            openPopover()
+        }
+    }
+
+    private func openPopover() {
+        guard let button = statusItem.button else { return }
+        syncPopoverModel()
+        NSApp.activate(ignoringOtherApps: true)
+        popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        popover.contentViewController?.view.window?.makeKey()
+        button.highlight(true)
+        startPopoverEventMonitors()
+    }
+
+    private func closePopover() {
+        guard popover.isShown else { return }
+        popover.performClose(nil)
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        stopPopoverEventMonitors()
+        statusItem?.button?.highlight(false)
+        popoverModel.clearUndoBanner()
+    }
+
+    private func startPopoverEventMonitors() {
+        stopPopoverEventMonitors()
+        globalClickMonitor = NSEvent.addGlobalMonitorForEvents(
+            matching: [.leftMouseDown, .rightMouseDown]
+        ) { [weak self] _ in
+            self?.closePopover()
+        }
+        localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self, self.popover.isShown else { return event }
+            if event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
+                event.charactersIgnoringModifiers?.lowercased() == "q"
+            {
+                NSApp.terminate(nil)
+                return nil
+            }
+            if event.keyCode == 53 {  // Escape
+                self.closePopover()
+                return nil
+            }
+            return event
+        }
+    }
+
+    private func stopPopoverEventMonitors() {
+        if let monitor = globalClickMonitor {
+            NSEvent.removeMonitor(monitor)
+            globalClickMonitor = nil
+        }
+        if let monitor = localKeyMonitor {
+            NSEvent.removeMonitor(monitor)
+            localKeyMonitor = nil
+        }
     }
 
     private func updateStatusItem() {
@@ -407,6 +517,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         image?.isTemplate = true
         statusItem?.button?.image = image
         statusItem?.button?.toolTip = "Chrome MCP Allow — \(statusTooltip())"
+        syncPopoverModel()
     }
 
     private func statusTitle() -> String {
@@ -445,254 +556,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return statusTitle()
     }
 
-    func menuNeedsUpdate(_ menu: NSMenu) {
-        menu.removeAllItems()
-
-        let statusLine = NSMenuItem(title: "Status: \(statusTitle())", action: nil, keyEquivalent: "")
-        statusLine.isEnabled = false
-        menu.addItem(statusLine)
-
-        if status == .watching, chromeHealth == .watching, activeDebugTargets.count > 1 {
-            for target in activeDebugTargets {
-                let targetItem = NSMenuItem(
-                    title: "  \(target.displayName) — 127.0.0.1:\(target.port)",
-                    action: nil,
-                    keyEquivalent: ""
-                )
-                targetItem.isEnabled = false
-                menu.addItem(targetItem)
-            }
-        }
-
-        if let errorText = policyLoadError {
-            let warn = NSMenuItem(
-                title: "Policy File Error — Click to Open",
-                action: #selector(openPolicyFile),
-                keyEquivalent: ""
-            )
-            warn.target = self
-            warn.toolTip = errorText
-            warn.image = symbolImage("exclamationmark.triangle")
-            menu.addItem(warn)
-        }
-
-        if status == .needsAccessibilityPermission {
-            let grant = NSMenuItem(
-                title: "Grant Accessibility Permission…",
-                action: #selector(grantAccessibility),
-                keyEquivalent: ""
-            )
-            grant.target = self
-            grant.image = symbolImage("lock.shield")
-            menu.addItem(grant)
-        }
-        menu.addItem(.separator())
-
-        // Allow Rules
-        let rules = policyStore.rules
-        let rulesHeader = NSMenuItem(title: "Allow Rules (\(rules.count))", action: nil, keyEquivalent: "")
-        rulesHeader.isEnabled = false
-        menu.addItem(rulesHeader)
-        if rules.isEmpty {
-            let empty = NSMenuItem(title: "No allow rules", action: nil, keyEquivalent: "")
-            empty.isEnabled = false
-            menu.addItem(empty)
-        } else {
-            for rule in rules {
-                let item = NSMenuItem(title: ruleTitle(rule), action: nil, keyEquivalent: "")
-                item.submenu = ruleSubmenu(for: rule)
-                menu.addItem(item)
-            }
-        }
-        menu.addItem(.separator())
-
-        // Recent Activity submenu
-        let activityItem = NSMenuItem(
-            title: "Recent Activity (\(recentActivities.count))", action: nil, keyEquivalent: "")
-        activityItem.image = symbolImage("clock.arrow.circlepath")
-        activityItem.submenu = recentActivitySubmenu()
-        menu.addItem(activityItem)
-
-        menu.addItem(.separator())
-
-        // Policy & Log actions
-        let openPolicy = NSMenuItem(
-            title: "Open Policy File", action: #selector(openPolicyFile), keyEquivalent: ",")
-        openPolicy.target = self
-        openPolicy.image = symbolImage("doc.text")
-        menu.addItem(openPolicy)
-
-        let openLog = NSMenuItem(
-            title: "Open Log File", action: #selector(openLogFile), keyEquivalent: "l")
-        openLog.target = self
-        openLog.image = symbolImage("text.alignleft")
-        menu.addItem(openLog)
-
-        let reload = NSMenuItem(
-            title: "Reload Policy", action: #selector(reloadPolicy), keyEquivalent: "r")
-        reload.target = self
-        reload.image = symbolImage("arrow.clockwise")
-        menu.addItem(reload)
-
-        menu.addItem(.separator())
-
-        // Launch at Login (only meaningful when running from an .app bundle)
-        if isRunningFromAppBundle {
-            let loginItem = NSMenuItem(
-                title: "Launch at Login", action: #selector(toggleLaunchAtLogin), keyEquivalent: "")
-            loginItem.target = self
-            loginItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
-            menu.addItem(loginItem)
-        }
-
-        let pauseItem = NSMenuItem(
-            title: paused ? "Resume Watching" : "Pause Watching",
-            action: #selector(togglePause),
-            keyEquivalent: "p"
-        )
-        pauseItem.target = self
-        pauseItem.image = symbolImage(paused ? "play.circle" : "pause.circle")
-        menu.addItem(pauseItem)
-
-        let quit = NSMenuItem(
-            title: "Quit Chrome MCP Allow", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
-        menu.addItem(quit)
-    }
-
-    private func symbolImage(_ name: String) -> NSImage? {
-        let image = NSImage(systemSymbolName: name, accessibilityDescription: nil)
-        image?.isTemplate = true
-        return image
-    }
-
     private var isRunningFromAppBundle: Bool {
         Bundle.main.bundlePath.hasSuffix(".app")
     }
 
-    private func ruleTitle(_ rule: AllowRule) -> String {
-        let name = rule.title
-        switch rule.kind {
-        case .chainSignature:
-            return "\(name) [\(rule.value.prefix(12))…]"
-        case .executablePath:
-            let short = abbreviateAndTruncatePath(rule.value, maxLength: 42)
-            return name == short ? name : "\(name) — \(short)"
-        case .processTitle:
-            return name == rule.value ? name : "\(name) — \(rule.value)"
-        }
-    }
+    // MARK: - Actions
 
-    private func abbreviateAndTruncatePath(_ path: String, maxLength: Int) -> String {
-        let shortened = RequestPanelController.abbreviateHomePath(path)
-        guard shortened.count > maxLength, maxLength >= 10 else { return shortened }
-        let keepHead = (maxLength - 1) / 2
-        let keepTail = maxLength - 1 - keepHead
-        return "\(shortened.prefix(keepHead))…\(shortened.suffix(keepTail))"
-    }
-
-    private func ruleSubmenu(for rule: AllowRule) -> NSMenu {
-        let submenu = NSMenu()
-        let kindItem = NSMenuItem(title: "Kind: \(rule.kind.rawValue)", action: nil, keyEquivalent: "")
-        kindItem.isEnabled = false
-        submenu.addItem(kindItem)
-
-        let valueItem = NSMenuItem(title: "Value: \(rule.value)", action: nil, keyEquivalent: "")
-        valueItem.isEnabled = false
-        submenu.addItem(valueItem)
-
-        if let createdAt = rule.createdAt {
-            let formatted = Self.ruleDateFormatter.string(from: createdAt)
-            let createdItem = NSMenuItem(title: "Added: \(formatted)", action: nil, keyEquivalent: "")
-            createdItem.isEnabled = false
-            submenu.addItem(createdItem)
-        }
-        submenu.addItem(.separator())
-
-        let copyItem = NSMenuItem(title: "Copy Value", action: #selector(copyRuleValueAction(_:)), keyEquivalent: "")
-        copyItem.target = self
-        copyItem.representedObject = rule.value
-        copyItem.image = symbolImage("doc.on.doc")
-        submenu.addItem(copyItem)
-
-        let removeItem = NSMenuItem(title: "Remove Rule", action: #selector(removeRuleAction(_:)), keyEquivalent: "")
-        removeItem.target = self
-        removeItem.representedObject = rule.key
-        removeItem.image = symbolImage("trash")
-        submenu.addItem(removeItem)
-        return submenu
-    }
-
-    private func recentActivitySubmenu() -> NSMenu {
-        let submenu = NSMenu()
-        if recentActivities.isEmpty {
-            let empty = NSMenuItem(title: "No activity yet", action: nil, keyEquivalent: "")
-            empty.isEnabled = false
-            submenu.addItem(empty)
-            return submenu
-        }
-        for activity in recentActivities {
-            let time = Self.activityTimeFormatter.string(from: activity.timestamp)
-            let verb: String
-            let iconName: String
-            switch activity.kind {
-            case .autoAllowed:
-                verb = "Auto-allowed"
-                iconName = "checkmark.shield"
-            case .autoCancelledOrphan:
-                verb = "Dismissed stale prompt"
-                iconName = "xmark.shield"
-            case .allowedOnce:
-                verb = "Allowed once"
-                iconName = "checkmark.circle"
-            case .alwaysAllowed:
-                verb = "Always allowed"
-                iconName = "checkmark.seal"
-            case .denied:
-                verb = "Denied"
-                iconName = "xmark.circle"
-            }
-            let item = NSMenuItem(
-                title: "\(time) · \(verb) \(activity.summary)", action: nil, keyEquivalent: "")
-            item.isEnabled = false
-            item.image = symbolImage(iconName)
-            item.toolTip = activity.detail
-            submenu.addItem(item)
-        }
-        submenu.addItem(.separator())
-        let clear = NSMenuItem(title: "Clear History", action: #selector(clearRecentActivity), keyEquivalent: "")
-        clear.target = self
-        submenu.addItem(clear)
-        return submenu
-    }
-
-    // MARK: - Menu Actions
-
-    @objc private func grantAccessibility() {
+    private func grantAccessibility() {
         Permission.openAccessibilitySettings()
     }
 
-    @objc private func copyRuleValueAction(_ sender: NSMenuItem) {
-        guard let value = sender.representedObject as? String else { return }
-        let pb = NSPasteboard.general
-        pb.clearContents()
-        pb.setString(value, forType: .string)
-    }
-
-    @objc private func removeRuleAction(_ sender: NSMenuItem) {
-        guard let key = sender.representedObject as? String,
-            let rule = policyStore.rules.first(where: { $0.key == key })
-        else { return }
+    private func removeRule(_ rule: AllowRule) {
         do {
             try policyStore.remove(rule)
             policyFileWatcher?.noteInternalChange()
             log.log("event=rule_removed rule=\(rule.key)")
+            popoverModel.recordRemovedRule(rule)
+            syncPopoverModel()
         } catch {
             log.log("event=rule_remove_failed rule=\(rule.key) error=\(error.localizedDescription)")
             presentErrorAlert(title: "Could Not Remove Rule", message: error.localizedDescription)
         }
     }
 
-    @objc private func openPolicyFile() {
+    private func undoRemoveRule(_ rule: AllowRule) {
+        do {
+            try policyStore.add(rule)
+            policyFileWatcher?.noteInternalChange()
+            log.log("event=rule_restored rule=\(rule.key)")
+            popoverModel.clearUndoBanner()
+            syncPopoverModel()
+        } catch {
+            log.log("event=rule_restore_failed rule=\(rule.key) error=\(error.localizedDescription)")
+            presentErrorAlert(title: "Could Not Restore Rule", message: error.localizedDescription)
+        }
+    }
+
+    private func openPolicyFile() {
         do {
             try policyStore.ensureFileExists()
             policyFileWatcher?.noteInternalChange()
@@ -703,16 +603,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    @objc private func openLogFile() {
+    private func openLogFile() {
         log.ensureFileExists()
         NSWorkspace.shared.open(log.fileURL)
     }
 
-    @objc private func reloadPolicy() {
-        reloadPolicyFromDisk(showErrorAlert: true, source: "manual")
-    }
-
-    private func reloadPolicyFromDisk(showErrorAlert: Bool, source: String) {
+    private func reloadPolicyFromDisk(source: String) {
         do {
             try policyStore.load()
             policyLoadError = nil
@@ -722,13 +618,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             policyLoadError = error.localizedDescription
             updateStatusItem()
             log.log("event=policy_reload_failed source=\(source) error=\(error.localizedDescription)")
-            if showErrorAlert {
-                presentErrorAlert(title: "Failed to Reload Policy", message: error.localizedDescription)
-            }
         }
     }
 
-    @objc private func toggleLaunchAtLogin() {
+    private func toggleLaunchAtLogin() {
         let service = SMAppService.mainApp
         do {
             if service.status == .enabled {
@@ -738,6 +631,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 try service.register()
                 log.log("event=launch_at_login enabled=true")
             }
+            syncPopoverModel()
         } catch {
             log.log("event=launch_at_login_failed error=\(error.localizedDescription)")
             presentErrorAlert(
@@ -747,13 +641,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    @objc private func clearRecentActivity() {
+    private func clearRecentActivity() {
         recentActivities.removeAll()
-    }
-
-    @objc private func togglePause() {
-        paused.toggle()
-        watcher.setPaused(paused)
+        syncPopoverModel()
     }
 
     private func presentErrorAlert(title: String, message: String) {

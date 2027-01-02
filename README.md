@@ -39,7 +39,7 @@ Grab the latest notarized DMG from [Releases](https://github.com/rxliuli/chrome-
 - **Low-overhead detection** — native Darwin `libproc` socket inspection (no `lsof` polling) with automatic `DevToolsActivePort` & dynamic port discovery across Chrome channels, paired with multi-PID `AXObserver` (`kAXSheetCreatedNotification`), suspending timers completely when paused or Chrome is closed
 - **Multilingual Chrome UI** — reads Chrome's installed `locale.pak` directly (verified across `en`, `zh_CN`, `ja`, `de`, `fr`, `ar`) with structural fallback
 - **Non-blocking confirmation panel** — pre-selects the auto-detected initiator, lets you click any eligible process in the ancestor chain to override which level **Always Allow** saves (with an inline warning for broad runtimes/shells/terminals), previews the exact rule in real time, and offers one-click copy of the full chain
-- **Menu bar controls** — allow-rule management, recent activity log, auto-reloading `policy.json`, decision log (`~/Library/Logs/ChromeMCPAllow.log` with rotation), Launch at Login, and pause/resume
+- **Menu bar popover** — compact two-tab popover for allow rules (hover to remove with undo) and recent activity, plus auto-reloading `policy.json`, decision log (`~/Library/Logs/ChromeMCPAllow.log` with rotation), and Launch at Login
 
 ## Policy
 
