@@ -50,6 +50,38 @@ final class DecisionCoordinatorTests: XCTestCase {
         XCTAssertTrue(text.contains("event=prompt_dismissed action=allow attempt=1 method=axpress"))
     }
 
+    func testCancelOrphanPressesCancelLogsAndPersistsNothing() throws {
+        let controller = FakePromptController()
+        controller.showPrompt()
+        let prompt = try XCTUnwrap(controller.currentPrompt())
+        let coordinator = makeCoordinator(controller)
+
+        let result = coordinator.cancelOrphan(prompt: prompt)
+        XCTAssertEqual(result, .dismissed)
+        XCTAssertEqual(controller.pressedActions, [.cancel])
+        XCTAssertEqual(controller.fallbackCalls, 0)
+        XCTAssertTrue(policy.rules.isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: policyURL.path))
+
+        let text = logContents(log)
+        XCTAssertTrue(text.contains("event=auto_cancel_orphan chrome_pid=43010 generation=1"))
+        XCTAssertTrue(text.contains("event=press action=cancel attempt=1 result=pressed generation=1"))
+        XCTAssertTrue(text.contains("event=prompt_dismissed action=cancel attempt=1 method=axpress"))
+    }
+
+    func testCancelOrphanAbortsIfDifferentPromptReplacedIt() throws {
+        let controller = FakePromptController()
+        controller.showPrompt()
+        let stalePrompt = try XCTUnwrap(controller.currentPrompt())
+        controller.showPrompt()  // generation 2
+        let coordinator = makeCoordinator(controller)
+
+        let result = coordinator.cancelOrphan(prompt: stalePrompt)
+        XCTAssertEqual(result, .aborted("different_prompt"))
+        XCTAssertTrue(controller.pressedActions.isEmpty)
+        XCTAssertEqual(controller.prompt?.generation, 2)
+    }
+
     func testRetriesOnceWhenFirstPressHasNoEffect() throws {
         let controller = FakePromptController()
         controller.showPrompt()

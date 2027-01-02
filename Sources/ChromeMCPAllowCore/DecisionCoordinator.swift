@@ -101,6 +101,14 @@ public final class DecisionCoordinator {
         return pressAndVerify(action: .allow, expecting: prompt)
     }
 
+    /// Dismisses an orphaned prompt (no active client connected to Chrome's debugging port).
+    /// Always presses Cancel (never Allow) and persists nothing.
+    @discardableResult
+    public func cancelOrphan(prompt: PromptSnapshot) -> PromptActionResult {
+        log.log("event=auto_cancel_orphan chrome_pid=\(prompt.chromePID) generation=\(prompt.generation)")
+        return pressAndVerify(action: .cancel, expecting: prompt)
+    }
+
     /// The user answered the alert.
     @discardableResult
     public func apply(

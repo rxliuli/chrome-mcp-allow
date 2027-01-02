@@ -116,6 +116,10 @@ final class FakePromptController: ChromePromptControlling {
         prompt = nil
     }
 
+    func restorePrompt(_ snapshot: PromptSnapshot) {
+        prompt = snapshot
+    }
+
     func isChromeRunning() -> Bool {
         chromeRunningCalls += 1
         return chromeRunning
@@ -166,6 +170,7 @@ final class FakePromptController: ChromePromptControlling {
 
 final class FakeConnectionLister: ConnectionListing {
     var clients: [ClientConnection] = []
+    var serverPresenceOverride: ServerClientPresence?
     private(set) var listCalls = 0
     init(clients: [ClientConnection] = []) {
         self.clients = clients
@@ -173,6 +178,10 @@ final class FakeConnectionLister: ConnectionListing {
     func establishedClients() -> [ClientConnection] {
         listCalls += 1
         return clients
+    }
+    func serverClientPresence(forChromePID chromePID: pid_t) -> ServerClientPresence {
+        if let override = serverPresenceOverride { return override }
+        return clients.contains(where: { $0.matches(serverPID: chromePID) }) ? .active : .none
     }
 }
 

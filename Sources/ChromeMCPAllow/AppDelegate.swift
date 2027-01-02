@@ -638,6 +638,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             case .autoAllowed:
                 verb = "Auto-allowed"
                 iconName = "checkmark.shield"
+            case .autoCancelledOrphan:
+                verb = "Dismissed stale prompt"
+                iconName = "xmark.shield"
             case .allowedOnce:
                 verb = "Allowed once"
                 iconName = "checkmark.circle"

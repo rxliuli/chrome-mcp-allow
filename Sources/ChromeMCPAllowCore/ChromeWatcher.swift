@@ -11,6 +11,7 @@ public enum ChromeHealth: Equatable {
 public struct WatcherActivity: Equatable {
     public enum Kind: String, Equatable {
         case autoAllowed = "auto_allowed"
+        case autoCancelledOrphan = "auto_cancelled_orphan"
         case allowedOnce = "allowed_once"
         case alwaysAllowed = "always_allowed"
         case denied = "denied"
@@ -41,6 +42,9 @@ public final class ChromeWatcher {
 
     public let port: Int?
     public let pollInterval: TimeInterval
+    /// Continuous active observation duration (seconds) a prompt must have zero connected
+    /// debugging clients before being auto-cancelled as an orphaned prompt. Set `<= 0` to disable.
+    public let orphanCancelDelay: TimeInterval
     public private(set) var status: Status = .stopped
     public private(set) var chromeHealth: ChromeHealth = .chromeNotRunning
     public private(set) var activeDebugTargets: [DebugTarget] = []
@@ -89,7 +93,9 @@ public final class ChromeWatcher {
     private enum Session {
         case idle
         /// Prompt visible, but no new client connection could be attributed to it yet.
-        case ignored(PromptSnapshot)
+        /// `orphanSince` records the active observation timestamp when this Chrome instance
+        /// first had zero established clients (both client- and server-side).
+        case ignored(PromptSnapshot, orphanSince: TimeInterval?)
         /// Alert presented to the user; waiting for a decision.
         case awaitingDecision(UnknownRequest)
         /// Decision applied for this exact prompt; waiting for it to disappear.
@@ -114,6 +120,7 @@ public final class ChromeWatcher {
         port: Int? = nil,
         pollInterval: TimeInterval = 0.3,
         verifyTimeout: TimeInterval = 1.0,
+        orphanCancelDelay: TimeInterval = 3.0,
         askUser: @escaping (UnknownRequest, @escaping (DecisionResponse?) -> Void) -> Void,
         dismissUserAlert: @escaping () -> Void,
         deliverToMain: @escaping (@escaping () -> Void) -> Void = { DispatchQueue.main.async(execute: $0) },
@@ -130,6 +137,7 @@ public final class ChromeWatcher {
         self.log = log
         self.port = port
         self.pollInterval = pollInterval
+        self.orphanCancelDelay = orphanCancelDelay
         self.askUser = askUser
         self.dismissUserAlert = dismissUserAlert
         self.deliverToMain = deliverToMain
@@ -443,7 +451,7 @@ public final class ChromeWatcher {
                 "event=prompt_detected chrome_pid=\(prompt.chromePID) bundle_id=\(prompt.chromeBundleIdentifier) title=\"\(prompt.title)\" generation=\(prompt.generation) match=\(prompt.matchKind.rawValue) locale=\(prompt.locale) allow_title=\"\(prompt.allowButtonTitle ?? "")\" cancel_title=\"\(prompt.cancelButtonTitle ?? "")\" has_allow=\(prompt.hasAllowButton) has_cancel=\(prompt.hasCancelButton)"
             )
             beginAttribution(prompt: prompt, newConnections: newConnections, snapshot: snapshot)
-        case .ignored(let ignoredPrompt):
+        case .ignored(let ignoredPrompt, let orphanSince):
             guard let prompt, prompt == ignoredPrompt else {
                 // Prompt gone or replaced by a different one; evaluate fresh on the next tick.
                 session = .idle
@@ -456,6 +464,21 @@ public final class ChromeWatcher {
                     "event=late_client_attributed pids=\(uniquePIDs(in: newConnections).map(String.init).joined(separator: ",")) generation=\(prompt.generation)"
                 )
                 beginAttribution(prompt: prompt, newConnections: newConnections, snapshot: snapshot)
+                return
+            }
+            guard orphanCancelDelay > 0 else { return }
+            if isOrphanedPrompt(prompt, snapshot: snapshot) {
+                let activeNow = tracker.activeObservationTime
+                if let started = orphanSince {
+                    if (activeNow - started) >= orphanCancelDelay {
+                        cancelOrphanPrompt(prompt, orphanDuration: activeNow - started)
+                    }
+                } else {
+                    session = .ignored(prompt, orphanSince: activeNow)
+                }
+            } else if orphanSince != nil {
+                // A client connection appeared (e.g. baseline or server-side); reset orphan timer.
+                session = .ignored(prompt, orphanSince: nil)
             }
         case .awaitingDecision(let request):
             if prompt == nil {
@@ -488,7 +511,11 @@ public final class ChromeWatcher {
             log.log(
                 "event=no_new_client connections=\(snapshot.count) baseline=\(tracker.baselineConnections.count) generation=\(prompt.generation)"
             )
-            session = .ignored(prompt)
+            let orphanSince =
+                (orphanCancelDelay > 0 && isOrphanedPrompt(prompt, snapshot: snapshot))
+                ? tracker.activeObservationTime
+                : nil
+            session = .ignored(prompt, orphanSince: orphanSince)
             return
         }
         let ports = Set(newConnections.map(\.remotePort)).sorted().map(String.init).joined(separator: ",")
@@ -503,7 +530,7 @@ public final class ChromeWatcher {
             log.log(
                 "event=no_new_client reason=clients_gone connections=\(snapshot.count) generation=\(prompt.generation)"
             )
-            session = .ignored(prompt)
+            session = .ignored(prompt, orphanSince: nil)
             return
         }
         for requester in requesters {
@@ -571,6 +598,38 @@ public final class ChromeWatcher {
     }
 
     // MARK: - Helpers
+
+    /// True only when both the client-side socket scan and Chrome's own server-side socket table
+    /// confirm zero active debugging clients for `prompt.chromePID`.
+    private func isOrphanedPrompt(_ prompt: PromptSnapshot, snapshot: [ClientConnection]) -> Bool {
+        let hasClientMatch = snapshot.contains { $0.matches(serverPID: prompt.chromePID) }
+        guard !hasClientMatch else { return false }
+        return connections.serverClientPresence(forChromePID: prompt.chromePID) == .none
+    }
+
+    private func cancelOrphanPrompt(_ prompt: PromptSnapshot, orphanDuration: TimeInterval) {
+        let orphanMs = Int(orphanDuration * 1000)
+        log.log(
+            "event=orphan_prompt_detected chrome_pid=\(prompt.chromePID) generation=\(prompt.generation) orphan_ms=\(orphanMs)"
+        )
+        let result = coordinator.cancelOrphan(prompt: prompt)
+        let dismissed = result == .dismissed || result == .dismissedWithFallback
+        if dismissed {
+            let debugPort = activeDebugTargets.first(where: { $0.chromePID == prompt.chromePID })?.port ?? port
+            emitOrphanCancelledActivity(prompt: prompt, debugPort: debugPort)
+        }
+        session = .acted(prompt, dismissed: dismissed)
+    }
+
+    private func emitOrphanCancelledActivity(prompt: PromptSnapshot, debugPort: Int?) {
+        guard let callback = onActivity else { return }
+        let targetDesc = debugPort.map { "\(prompt.chromeDisplayName) (:\($0))" } ?? prompt.chromeDisplayName
+        let activity = WatcherActivity(
+            kind: .autoCancelledOrphan,
+            summary: "(\(prompt.chromeDisplayName))",
+            detail: "\(targetDesc) · Client disconnected before approval")
+        deliverToMain { callback(activity) }
+    }
 
     private func emitActivity(
         kind: WatcherActivity.Kind,

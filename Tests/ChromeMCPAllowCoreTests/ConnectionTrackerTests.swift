@@ -344,11 +344,14 @@ final class ConnectionTrackerTests: XCTestCase {
         )
         XCTAssertTrue(lister.establishedClients().isEmpty)
         XCTAssertEqual(lister.isDebugPortListening(), true)
+        XCTAssertEqual(lister.serverClientPresence(forChromePID: getpid()), .none)
+        XCTAssertEqual(lister.serverClientPresence(forChromePID: getpid() + 99999), .unknown)
 
         // Connect a loopback client socket from this process and accept it.
         let clientFD = Darwin.socket(AF_INET, SOCK_STREAM, 0)
         XCTAssertGreaterThanOrEqual(clientFD, 0)
-        defer { Darwin.close(clientFD) }
+        var clientClosed = false
+        defer { if !clientClosed { Darwin.close(clientFD) } }
         let connRes = withUnsafePointer(to: &boundAddr) { ptr in
             ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
                 Darwin.connect(clientFD, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
@@ -357,7 +360,13 @@ final class ConnectionTrackerTests: XCTestCase {
         XCTAssertEqual(connRes, 0)
         let acceptedFD = Darwin.accept(serverFD, nil, nil)
         XCTAssertGreaterThanOrEqual(acceptedFD, 0)
-        defer { Darwin.close(acceptedFD) }
+        var acceptedClosed = false
+        defer { if !acceptedClosed { Darwin.close(acceptedFD) } }
+
+        // Even though `lister` excludes `getpid()` from client PID resolution (so establishedClients
+        // is empty), Chrome's own server socket table still reports `.active`!
+        XCTAssertTrue(lister.establishedClients().isEmpty)
+        XCTAssertEqual(lister.serverClientPresence(forChromePID: getpid()), .active)
 
         var clientAddr = sockaddr_in()
         var clientLen = socklen_t(MemoryLayout<sockaddr_in>.size)
@@ -382,6 +391,7 @@ final class ConnectionTrackerTests: XCTestCase {
         )
         _ = autoLister.establishedClients()
         XCTAssertEqual(autoLister.isDebugPortListening(), true)
+        XCTAssertEqual(autoLister.serverClientPresence(forChromePID: getpid()), .active)
         XCTAssertEqual(
             autoLister.activeDebugTargets(),
             [
@@ -397,6 +407,15 @@ final class ConnectionTrackerTests: XCTestCase {
             tagged.contains(where: {
                 $0.pid == getpid() && $0.localPort == clientPort && $0.remotePort == port && $0.serverPID == getpid()
             }))
+
+        // Once the client disconnects (even if server hasn't closed its half yet -> CLOSE_WAIT),
+        // serverClientPresence drops back to `.none`.
+        Darwin.close(clientFD)
+        clientClosed = true
+        Darwin.close(acceptedFD)
+        acceptedClosed = true
+        _ = autoLister.establishedClients()
+        XCTAssertEqual(autoLister.serverClientPresence(forChromePID: getpid()), .none)
     }
 
     func testSelectDebugPortsPrefersDevToolsActivePortAndFallsBackCleanly() {

@@ -1056,4 +1056,215 @@ final class ChromeWatcherTests: XCTestCase {
         watcher.stopOnQueue()
         XCTAssertFalse(watcher.isTimerActive)
     }
+
+    // MARK: - Orphaned prompt auto-cancellation
+
+    /// Regression test: background clients timed out and disconnected during DarkWake while
+    /// the lid was closed, leaving queued orphaned prompts with zero active TCP connections
+    /// after unlock. Each orphaned prompt must be auto-cancelled (never auto-allowed).
+    func testOrphanedQueuedPromptsAfterSleepAutoCancelSequentially() {
+        var activities: [WatcherActivity] = []
+        startWatcher()
+        watcher.onActivity = { activities.append($0) }
+        establishBaseline()
+
+        // Lid closes and system sleeps overnight.
+        watcher.setSystemSleepingOnQueue(true, now: t0.addingTimeInterval(1.0))
+        watcher.setDisplayAsleepOnQueue(true, now: t0.addingTimeInterval(1.0))
+        watcher.setScreenLockedOnQueue(true, now: t0.addingTimeInterval(1.0))
+
+        // Wake & unlock 8 hours later: all clients are gone, 2 orphaned prompts are queued.
+        let tWake = t0.addingTimeInterval(8 * 3600)
+        lister.clients = []
+        controller.showPrompt()  // generation 1
+        controller.pressBehaviors = [.pressedReplacesWithNewPrompt, .pressedClears]
+        watcher.setDisplayAsleepOnQueue(false, now: tWake)
+        watcher.setSystemSleepingOnQueue(false, now: tWake)
+        watcher.setScreenLockedOnQueue(false, now: tWake)
+
+        // Tick at unlock: prompt 1 detected with connections=0, not cancelled immediately.
+        watcher.tick(now: tWake)
+        XCTAssertTrue(controller.pressedActions.isEmpty)
+        XCTAssertTrue(alert.asked.isEmpty)
+
+        // Still before orphanCancelDelay (3.0s): no press yet.
+        watcher.tick(now: tWake.addingTimeInterval(2.7))
+        XCTAssertTrue(controller.pressedActions.isEmpty)
+
+        // At 3.0s active time: prompt 1 is auto-cancelled, immediately revealing queued prompt 2.
+        watcher.tick(now: tWake.addingTimeInterval(3.0))
+        XCTAssertEqual(controller.pressedActions, [.cancel])
+        XCTAssertEqual(controller.prompt?.generation, 2)
+        XCTAssertEqual(activities.count, 1)
+        XCTAssertEqual(activities.first?.kind, .autoCancelledOrphan)
+
+        // Next tick sees generation 2 != acted generation 1 -> resets session to idle;
+        // following tick begins orphan countdown for generation 2.
+        watcher.tick(now: tWake.addingTimeInterval(3.3))
+        watcher.tick(now: tWake.addingTimeInterval(3.6))
+        XCTAssertEqual(controller.pressedActions, [.cancel])
+
+        // 3.0s later: prompt 2 is also auto-cancelled.
+        watcher.tick(now: tWake.addingTimeInterval(6.6))
+        XCTAssertEqual(controller.pressedActions, [.cancel, .cancel])
+        XCTAssertNil(controller.prompt)
+        XCTAssertEqual(activities.count, 2)
+        XCTAssertTrue(alert.asked.isEmpty)
+        XCTAssertTrue(policy.rules.isEmpty)
+
+        let text = logContents(log)
+        XCTAssertTrue(text.contains("event=orphan_prompt_detected chrome_pid=43010 generation=1"))
+        XCTAssertTrue(text.contains("event=auto_cancel_orphan chrome_pid=43010 generation=1"))
+        XCTAssertTrue(text.contains("event=orphan_prompt_detected chrome_pid=43010 generation=2"))
+        XCTAssertTrue(text.contains("event=auto_cancel_orphan chrome_pid=43010 generation=2"))
+    }
+
+    func testLateClientArrivingBeforeOrphanDelayAutoAllowsInsteadOfCancelling() throws {
+        try policy.add(AllowRule(kind: .processTitle, value: "pi", displayName: "pi"))
+        chains.chains[new.pid] = piChain()
+        startWatcher()
+        establishBaseline()
+
+        // Prompt visible with zero clients initially.
+        lister.clients = []
+        controller.showPrompt()
+        watcher.tick(now: t0.addingTimeInterval(0.3))
+        watcher.tick(now: t0.addingTimeInterval(1.8))
+        XCTAssertTrue(controller.pressedActions.isEmpty)
+
+        // Before 3.0s expires, a real allowed client connects and is attributed.
+        lister.clients = [new]
+        watcher.tick(now: t0.addingTimeInterval(2.1))
+        XCTAssertEqual(controller.pressedActions, [.allow])
+        XCTAssertTrue(logContents(log).contains("event=auto_allow pids=43489"))
+        XCTAssertFalse(logContents(log).contains("event=auto_cancel_orphan"))
+    }
+
+    func testPromptWithExistingBaselineClientIsNeverAutoCancelledAsOrphan() {
+        startWatcher()
+        establishBaseline()
+
+        // Baseline client is still connected (e.g. watcher restarted while prompt was open).
+        controller.showPrompt()
+        lister.clients = [existing]
+        watcher.tick(now: t0.addingTimeInterval(0.3))
+        watcher.tick(now: t0.addingTimeInterval(5.0))
+        watcher.tick(now: t0.addingTimeInterval(15.0))
+
+        XCTAssertTrue(controller.pressedActions.isEmpty)
+        XCTAssertTrue(alert.asked.isEmpty)
+        XCTAssertFalse(logContents(log).contains("event=auto_cancel_orphan"))
+    }
+
+    func testPromptWithActiveOrUnknownServerSidePresenceIsNeverAutoCancelled() {
+        startWatcher()
+        establishBaseline()
+
+        // Client list is empty (e.g. root/other-user client could not be inspected via libproc),
+        // but server-side socket table still reports an active connection.
+        lister.clients = []
+        lister.serverPresenceOverride = .active
+        controller.showPrompt()
+        watcher.tick(now: t0.addingTimeInterval(0.3))
+        watcher.tick(now: t0.addingTimeInterval(10.0))
+        XCTAssertTrue(controller.pressedActions.isEmpty)
+
+        // Unknown server-side presence (could not verify Chrome's listening port) must also not cancel.
+        lister.serverPresenceOverride = .unknown
+        watcher.tick(now: t0.addingTimeInterval(20.0))
+        XCTAssertTrue(controller.pressedActions.isEmpty)
+        XCTAssertFalse(logContents(log).contains("event=auto_cancel_orphan"))
+    }
+
+    func testOrphanTimerFreezesAcrossSleepAndAXScanFailures() throws {
+        startWatcher()
+        establishBaseline()
+
+        lister.clients = []
+        controller.showPrompt()
+        watcher.tick(now: t0.addingTimeInterval(0.3))
+        watcher.tick(now: t0.addingTimeInterval(1.8))  // 1.5s active elapsed
+        XCTAssertTrue(controller.pressedActions.isEmpty)
+
+        // Sleep for 60s: active observation time freezes at 1.5s.
+        watcher.setDisplayAsleepOnQueue(true, now: t0.addingTimeInterval(1.8))
+        let tWake = t0.addingTimeInterval(61.8)
+        watcher.setDisplayAsleepOnQueue(false, now: tWake)
+        watcher.tick(now: tWake.addingTimeInterval(0.5))  // 2.0s total active < 3.0s
+        XCTAssertTrue(controller.pressedActions.isEmpty)
+
+        // AX recovers with same prompt still visible (generation preserved).
+        let saved = try XCTUnwrap(controller.prompt)
+        controller.clearPrompt()
+        controller.lastPromptScanReliable = false
+        controller.lastPromptScanErrorCode = AXError.cannotComplete.rawValue
+        watcher.tick(now: tWake.addingTimeInterval(10.5))
+        XCTAssertTrue(controller.pressedActions.isEmpty)
+
+        // AX recovers with the exact same prompt snapshot: still only 2.0s active elapsed.
+        controller.lastPromptScanReliable = true
+        controller.lastPromptScanErrorCode = nil
+        controller.restorePrompt(saved)
+        watcher.tick(now: tWake.addingTimeInterval(11.0))  // resumes clock at 2.0s
+        XCTAssertTrue(controller.pressedActions.isEmpty)
+
+        // 0.8s later -> 2.8s active (< 3.0s) -> still not cancelled.
+        watcher.tick(now: tWake.addingTimeInterval(11.8))
+        XCTAssertTrue(controller.pressedActions.isEmpty)
+
+        // 0.2s later -> 3.0s active -> auto-cancelled!
+        watcher.tick(now: tWake.addingTimeInterval(12.0))
+        XCTAssertEqual(controller.pressedActions, [.cancel])
+    }
+
+    func testMultiChannelOrphanCancelsEmptyStableWhileDevHasActiveClient() {
+        let stablePID: pid_t = 79082
+        let devPID: pid_t = 52600
+        let devClient = ClientConnection(
+            pid: 52596, processName: "node", localPort: 60456, remotePort: 60157, serverPID: devPID)
+
+        final class PerChannelPresenceLister: ConnectionListing {
+            var clients: [ClientConnection] = []
+            var presenceByPID: [pid_t: ServerClientPresence] = [:]
+            func establishedClients() -> [ClientConnection] { clients }
+            func serverClientPresence(forChromePID chromePID: pid_t) -> ServerClientPresence {
+                presenceByPID[chromePID] ?? .unknown
+            }
+        }
+        let multiLister = PerChannelPresenceLister()
+        multiLister.clients = [devClient]
+        multiLister.presenceByPID = [stablePID: .none, devPID: .active]
+
+        watcher = ChromeWatcher(
+            controller: controller,
+            connections: multiLister,
+            chainProvider: chains,
+            policy: policy,
+            log: log,
+            pollInterval: 3600,
+            verifyTimeout: 0.15,
+            orphanCancelDelay: 3.0,
+            askUser: alert.ask,
+            dismissUserAlert: alert.dismiss,
+            deliverToMain: { $0() },
+            returnToQueue: { $0() }
+        )
+        watcher.startOnQueue(scheduleTimer: false)
+        watcher.setAccessibilityTrustedOnQueue(true)
+
+        // Baseline tick with Dev's client connected.
+        watcher.tick(now: t0)
+
+        // Stable shows an orphaned prompt while Dev still has an active client.
+        controller.showPrompt(
+            chromePID: stablePID,
+            chromeBundleIdentifier: ChromeChannel.stable.bundleIdentifier,
+            chromeDisplayName: ChromeChannel.stable.displayName)
+        watcher.tick(now: t0.addingTimeInterval(0.3))
+        watcher.tick(now: t0.addingTimeInterval(3.3))
+
+        XCTAssertEqual(controller.pressedActions, [.cancel])
+        XCTAssertTrue(alert.asked.isEmpty)
+        XCTAssertTrue(logContents(log).contains("event=auto_cancel_orphan chrome_pid=\(stablePID) generation=1"))
+    }
 }

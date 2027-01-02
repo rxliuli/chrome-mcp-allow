@@ -48,6 +48,17 @@ public struct ClientConnection: Codable, Hashable, Equatable {
     }
 }
 
+/// Whether the Chrome server process itself reports active established debugging sockets.
+public enum ServerClientPresence: Equatable {
+    /// Verified directly from Chrome's socket table that zero debugging clients are connected.
+    case none
+    /// At least one established debugging socket exists on the Chrome server side (even if
+    /// the peer client PID could not be inspected due to permissions).
+    case active
+    /// Server-side socket state could not be verified for this Chrome process.
+    case unknown
+}
+
 public protocol ConnectionListing {
     /// Clients with an ESTABLISHED TCP connection to any active Chrome remote debugging port
     /// (the Chrome-side/server rows are excluded).
@@ -57,11 +68,15 @@ public protocol ConnectionListing {
     func isDebugPortListening() -> Bool?
     /// Active Chrome remote debugging listeners observed during the last scan.
     func activeDebugTargets() -> [DebugTarget]
+    /// Server-side established connection presence for the given Chrome main PID, used to
+    /// confirm a prompt is truly orphaned before auto-cancelling it.
+    func serverClientPresence(forChromePID chromePID: pid_t) -> ServerClientPresence
 }
 
 public extension ConnectionListing {
     func isDebugPortListening() -> Bool? { nil }
     func activeDebugTargets() -> [DebugTarget] { [] }
+    func serverClientPresence(forChromePID chromePID: pid_t) -> ServerClientPresence { .unknown }
 }
 
 /// Native Darwin `libproc`-based client connection lister with a two-tier fast path:
@@ -136,6 +151,25 @@ public final class LibprocConnectionLister: ConnectionListing {
         lock.lock()
         defer { lock.unlock() }
         return lastActiveTargets
+    }
+
+    public func serverClientPresence(forChromePID chromePID: pid_t) -> ServerClientPresence {
+        lock.lock()
+        defer { lock.unlock() }
+        let inspectedTarget: Bool
+        if lastActiveTargets.contains(where: { $0.chromePID == chromePID }) {
+            inspectedTarget = true
+        } else if fixedPort != nil && lastListeningState == true && lastActiveTargets.isEmpty {
+            // Fixed-port listener owned by a helper process outside `processesProvider`.
+            inspectedTarget = true
+        } else {
+            inspectedTarget = false
+        }
+        guard inspectedTarget else { return .unknown }
+        let hasEstablished = cachedPortPairs.contains { pair in
+            pair.serverPID == nil || pair.serverPID == chromePID
+        }
+        return hasEstablished ? .active : .none
     }
 
     public func establishedClients() -> [ClientConnection] {
@@ -751,6 +785,8 @@ public final class ConnectionTracker {
     public var recentlyPromotedConnections: Set<ClientConnection> { Set(promotedAt.keys) }
     /// True while active observation time is frozen (display sleep, system sleep, or screen lock).
     public var isTimeSuspended: Bool { suspended }
+    /// Cumulative awake/unlocked/AX-reliable observation time in seconds.
+    public var activeObservationTime: TimeInterval { activeClock }
 
     /// Suspends or resumes the active-time clock used for `settleInterval` and
     /// `recentPromotionWindow` without modifying `baseline` or pending connections.
